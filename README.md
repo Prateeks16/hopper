@@ -2,7 +2,7 @@
 
 Send a large file to someone with a link. The file streams live from the sender, through a small Go server, to the receiver. The server never stores it.
 
-> **Status: early.** This is step 1: the transfer engine, tested on one computer. There is no web page yet, and it is not ready to run on the internet. See [Roadmap](#roadmap).
+> **Status: early.** You can send and receive from a web page, tested on one computer. It is not ready to run on the internet yet. See [Roadmap](#roadmap).
 
 ## How it works
 
@@ -10,8 +10,8 @@ Send a large file to someone with a link. The file streams live from the sender,
 sender  --PUT /send/{id}-->  server (io.Pipe, nothing stored)  --GET /d/{id}-->  receiver
 ```
 
-1. The sender uploads a file under an ID. The upload waits until someone asks for that ID.
-2. The receiver downloads it with the same ID. The bytes go straight from the sender's upload into the receiver's download.
+1. The send page makes a random ID and starts uploading the file under it. The upload waits until someone asks for that ID.
+2. The receiver opens the link, `/r/{id}`, and presses Download. The bytes go straight from the sender's upload into the receiver's download.
 3. Memory use stays flat whatever the file size: a 3 GB transfer used about 12 MB.
 
 If either side drops out, the other gets an error. A broken download never looks like a complete file.
@@ -24,15 +24,29 @@ You need [Go](https://go.dev/dl/) 1.27 or newer.
 go run .
 ```
 
-The server listens on `localhost:8080`. Use `-addr` to change that, for example `go run . -addr localhost:9000`.
+Open <http://localhost:8080> in a browser:
 
-In a second terminal, send a file. The command waits until someone receives it:
+1. Choose a file, or drop it on the page.
+2. Copy the link and give it to the other person. On this computer, open it in a second window.
+3. Keep the page open. The file starts moving when the other person presses Download.
+
+Each link works once. The link page itself can be opened any number of times, so the previews that chat apps make do not use it up.
+
+The server listens on `localhost:8080`, so only your own computer can reach it. Use `-addr` to change that: `go run . -addr :8080` also lets in other devices on your network, such as your phone. Open the page at your computer's network address then, because the link is made from the address you opened.
+
+`go build` makes a single program with the web pages inside it.
+
+### From the command line
+
+Send a file. The command waits until someone receives it:
 
 ```sh
 curl -T movie.mp4 "http://localhost:8080/send/test1?name=movie.mp4"
 ```
 
-In a third terminal, receive it:
+Choose a new ID for each upload. An ID that was used in the last hour is refused with 409.
+
+In another terminal, receive it:
 
 ```sh
 curl -o received.mp4 http://localhost:8080/d/test1
@@ -44,8 +58,14 @@ On Windows PowerShell, type `curl.exe` instead of `curl`.
 
 | Request | What it does |
 |---|---|
-| `PUT /send/{id}?name=<file name>` | Upload a file. `id` is 1 to 64 letters, digits, `-` or `_`. `name` is optional and is made safe before use. Waits up to 10 minutes for a receiver. |
+| `GET /` | The page for sending a file. |
+| `GET /r/{id}` | The page for receiving it: file name, size and a Download button. It does not use up the transfer. 404 if no sender is waiting with this ID. |
+| `GET /status/{id}` | How the transfer is doing, for example `{"state":"waiting"}`. See the list of states below. 404 with `{"state":"unknown"}` if the ID is not known. |
+| `GET /static/{file}` | Styles, scripts and the icon. |
+| `PUT /send/{id}?name=<file name>` | Upload a file. `id` is 1 to 64 letters, digits, `-` or `_`. `name` is optional and is made safe before use. Waits up to 10 minutes for a receiver. Each ID works for one upload only. |
 | `GET /d/{id}` | Download the file. Each upload can be downloaded once. |
+
+Status codes of `PUT /send` and `GET /d`:
 
 | Status | Meaning |
 |---|---|
@@ -53,10 +73,22 @@ On Windows PowerShell, type `curl.exe` instead of `curl`.
 | 400 | Bad ID, or the upload broke off |
 | 404 | No sender is waiting with this ID |
 | 408 | No receiver came within 10 minutes |
-| 409 | A sender with this ID is already waiting |
+| 409 | This ID is in use, or was used in the last hour. Choose a new one. |
 | 502 | The receiver left before the end |
 | 503 | The server is shutting down |
 | 505 | HTTP/1.1 or newer is required |
+
+States in `GET /status/{id}`. The final states can be read for one hour after the end, unless the server restarts:
+
+| State | Meaning |
+|---|---|
+| `waiting` | No receiver yet |
+| `sending` | A receiver is downloading |
+| `delivered` | Final: every byte was passed on |
+| `failed` | Final: the receiver left before the end |
+| `cancelled` | Final: the sender left before the end |
+| `expired` | Final: no receiver came within 10 minutes |
+| `stopped` | Final: the server was shutting down |
 
 ## Tests
 
@@ -65,7 +97,7 @@ go vet ./...
 go test ./...
 ```
 
-The tests cover normal transfers and what happens when either side disconnects or pauses, uploads are refused, or file names are unsafe.
+The tests cover normal transfers and what happens when either side disconnects or pauses, uploads are refused, or file names are unsafe. They also check that opening the link does not use up the file.
 
 ## Learning from the code
 
@@ -74,9 +106,9 @@ Hopper is also a project for learning Go. [LEARNING.md](LEARNING.md) explains wh
 ## Roadmap
 
 - [x] **Step 1:** live transfer through the server, on one computer
-- [ ] **Step 2:** a web page to send and receive, with no install
+- [x] **Step 2:** a web page to send and receive, with no install
 - [ ] **Step 3:** resume after a dropped connection
-- [ ] **Step 4:** run on the internet, with HTTPS, random unguessable links and idle time limits
+- [ ] **Step 4:** run on the internet, with HTTPS and idle time limits
 
 Later: direct device-to-device transfers, and links that still work when the sender is offline.
 

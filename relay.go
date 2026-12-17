@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,10 @@ const (
 	// heartbeatEvery is how often we check that a waiting sender is still
 	// connected. See waitForReceiver for why we have to ask.
 	heartbeatEvery = 5 * time.Second
+
+	// keepOutcome is how long we remember an ID after its transfer has ended.
+	// See record.
+	keepOutcome = time.Hour
 
 	// drainTime is how long we go on reading an upload that we have refused.
 	// See refuseUpload.
@@ -47,6 +52,37 @@ const (
 	badID      = "ID must be 1 to 64 letters, digits, - or _"
 	needHTTP11 = "HTTP/1.1 or newer is required"
 )
+
+// The states of a transfer. It only ever moves forward: from waiting to sending
+// to one of the final states, or from waiting straight to a final state.
+// GET /status/{id} reports these words, and send.js knows them too.
+const (
+	stateWaiting = "waiting" // no receiver yet
+	stateSending = "sending" // a receiver has claimed it, and bytes are moving
+
+	// The final states.
+	stateDelivered = "delivered" // every byte was passed on
+	stateFailed    = "failed"    // the receiver left before the end
+	stateCancelled = "cancelled" // the sender left before the end
+	stateExpired   = "expired"   // no receiver came in time
+	stateStopped   = "stopped"   // the server was shutting down
+)
+
+// finalState picks the final state that fits the way a transfer ended.
+func finalState(err error) string {
+	switch {
+	case err == nil:
+		return stateDelivered
+	case errors.Is(err, errReceiverLeft):
+		return stateFailed
+	case errors.Is(err, errNoReceiver):
+		return stateExpired
+	case errors.Is(err, errStopping):
+		return stateStopped
+	default:
+		return stateCancelled
+	}
+}
 
 // transfer is one file on its way from a sender to a receiver.
 type transfer struct {
@@ -73,6 +109,18 @@ type transfer struct {
 	received chan error
 }
 
+// record is what the relay knows about one ID.
+//
+// Think of a cloakroom ticket. Once the coat has been handed over, the ticket is
+// marked as used, and nobody can hang up another coat with it. We keep the used
+// ticket for an hour, for two reasons. The sender can still ask how it went, and
+// a browser that repeats an upload by itself cannot bring a used link back to
+// life.
+type record struct {
+	state    string
+	transfer *transfer // nil once the transfer has ended, to free its memory
+}
+
 // relay introduces senders to receivers.
 type relay struct {
 	// net/http gives every connection its own goroutine (a lightweight thread
@@ -84,7 +132,7 @@ type relay struct {
 	//
 	// The habit is to put the mutex directly above what it protects.
 	mu      sync.Mutex
-	waiting map[string]*transfer // senders with no receiver yet, by ID
+	records map[string]*record // by ID
 
 	stopping <-chan struct{} // closed when the server begins to shut down
 
@@ -92,59 +140,97 @@ type relay struct {
 	// much shorter times.
 	maxWait        time.Duration
 	heartbeatEvery time.Duration
+	keepOutcome    time.Duration
 }
 
 func newRelay(stopping <-chan struct{}) *relay {
 	return &relay{
-		waiting:        make(map[string]*transfer),
+		records:        make(map[string]*record),
 		stopping:       stopping,
 		maxWait:        maxWait,
 		heartbeatEvery: heartbeatEvery,
+		keepOutcome:    keepOutcome,
 	}
 }
 
-// The next three methods are the only code that touches the map. Each holds the
+// The next six methods are the only code that touches the map. Each holds the
 // lock for a moment, never while waiting for the network.
 
-// add puts t on the waiting list. It reports false if the ID is already there.
+// add puts a new transfer on the list. It reports false if the ID is in use or
+// was used in the last hour.
 func (rl *relay) add(t *transfer) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock() // defer runs this when the function returns, on any path
 
-	if _, exists := rl.waiting[t.id]; exists {
+	if _, exists := rl.records[t.id]; exists {
 		return false
 	}
-	rl.waiting[t.id] = t
+	rl.records[t.id] = &record{state: stateWaiting, transfer: t}
 	return true
 }
 
-// take finds a transfer and removes it in one locked step. If two receivers ask
-// for the same ID at once, only one can get it. The other gets nil.
+// take finds a waiting transfer and marks it as sending in one locked step. If
+// two receivers ask for the same ID at once, only one can get it. The other gets
+// nil.
 func (rl *relay) take(id string) *transfer {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	t := rl.waiting[id] // nil if the ID is not in the map
-	if t != nil {
-		delete(rl.waiting, id)
-		close(t.claimed)
+	rec := rl.records[id] // nil if the ID is not in the map
+	if rec == nil || rec.state != stateWaiting {
+		return nil
 	}
-	return t
+	rec.state = stateSending
+	close(rec.transfer.claimed)
+	return rec.transfer
 }
 
-// remove takes t off the waiting list because its sender is giving up. It
-// reports false if t was not there, which means a receiver has just taken it.
-func (rl *relay) remove(t *transfer) bool {
+// giveUp ends a transfer that is still waiting. It reports false, and changes
+// nothing, if a receiver has just taken it.
+func (rl *relay) giveUp(id string, reason error) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	// Compare the transfer, not only the ID: after a receiver takes t, another
-	// sender may already be using the same ID, and we must not remove theirs.
-	if rl.waiting[t.id] != t {
+	if rl.records[id].state != stateWaiting {
 		return false
 	}
-	delete(rl.waiting, t.id)
+	rl.end(id, reason)
 	return true
+}
+
+// finish ends a transfer that a receiver took. err is nil if all went well.
+func (rl *relay) finish(id string, err error) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.end(id, err)
+}
+
+// end writes down how a transfer ended, and keeps that note for a while. The
+// caller must hold the lock.
+func (rl *relay) end(id string, err error) {
+	rl.records[id] = &record{state: finalState(err)}
+
+	// AfterFunc is like setting an alarm: it runs our function later, in its own
+	// goroutine. Every note gets its own alarm, so old ones never pile up.
+	time.AfterFunc(rl.keepOutcome, func() {
+		rl.mu.Lock()
+		defer rl.mu.Unlock()
+		delete(rl.records, id)
+	})
+}
+
+// peek looks an ID up and changes nothing, so it can be called any number of
+// times. state is empty if the ID is unknown. t is nil if there is no transfer,
+// or if it has ended.
+func (rl *relay) peek(id string) (t *transfer, state string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	rec := rl.records[id]
+	if rec == nil {
+		return nil, ""
+	}
+	return rec.transfer, rec.state
 }
 
 // handleSend serves PUT /send/{id}. The request body is the file.
@@ -173,17 +259,17 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 		received: make(chan error, 1),
 	}
 	if !rl.add(t) {
-		refuseUpload(w, "this ID is already waiting for a receiver", http.StatusConflict)
+		refuseUpload(w, "this ID is in use or was used before, choose a new one", http.StatusConflict)
 		return
 	}
 
 	started := time.Now()
-	log.Printf("transfer start: id=%s size=%d", id, t.size)
+	log.Printf("transfer start: tag=%s size=%d", logTag(id), t.size)
 
-	// If waiting failed, take the transfer off the list and tell the sender why.
-	// But a receiver may have claimed it at that very moment. Then remove
-	// reports false, and we carry on, because the receiver is counting on us.
-	if err := rl.waitForReceiver(w, r, t); err != nil && rl.remove(t) {
+	// If waiting failed, end the transfer and tell the sender why. But a receiver
+	// may have claimed it at that very moment. Then giveUp reports false, and we
+	// carry on, because the receiver is counting on us.
+	if err := rl.waitForReceiver(w, r, t); err != nil && rl.giveUp(id, err) {
 		logEnd(t, 0, started, err)
 		replyToSender(w, 0, err)
 		return
@@ -191,6 +277,7 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 
 	started = time.Now() // from here on, count sending time and not waiting time
 	sent, err := sendBody(w, r, t)
+	rl.finish(id, err)
 	logEnd(t, sent, started, err)
 	replyToSender(w, sent, err)
 }
@@ -312,9 +399,9 @@ func refuseUpload(w http.ResponseWriter, message string, status int) {
 
 // handleReceive serves GET /d/{id}. The response body is the file.
 func (rl *relay) handleReceive(w http.ResponseWriter, r *http.Request) {
-	// An ID can be used again for another file, and a 404 turns into a file as
-	// soon as a sender arrives. So no browser or proxy may keep a copy of any
-	// reply, good or bad, to answer a later request with.
+	// A 404 turns into a file as soon as a sender arrives, and back into a 404
+	// once the file has been taken. So no browser or proxy may keep a copy of
+	// any reply, good or bad, to answer a later request with.
 	w.Header().Set("Cache-Control", "no-store")
 
 	// A "GET" route also matches HEAD, which asks for the headers only. That
@@ -400,6 +487,16 @@ func receiveBody(w http.ResponseWriter, r *http.Request, t *transfer) error {
 	return err
 }
 
+// logTag gives a transfer a short name for the log. The ID itself must stay out
+// of the log, because it is the secret part of the link: whoever reads it could
+// take the file. SHA-256 works in one direction only. The same ID always gives the
+// same tag, so the lines of one transfer can be matched up, but nobody can work
+// out a random ID from its tag.
+func logTag(id string) string {
+	hash := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("%x", hash[:4]) // 4 bytes make 8 hexadecimal digits
+}
+
 // logEnd writes the closing log line of a transfer.
 func logEnd(t *transfer, bytes int64, started time.Time, err error) {
 	outcome := "complete"
@@ -407,7 +504,7 @@ func logEnd(t *transfer, bytes int64, started time.Time, err error) {
 		outcome = err.Error()
 	}
 	duration := time.Since(started).Round(time.Millisecond)
-	log.Printf("transfer end: id=%s bytes=%d duration=%s outcome=%q", t.id, bytes, duration, outcome)
+	log.Printf("transfer end: tag=%s bytes=%d duration=%s outcome=%q", logTag(t.id), bytes, duration, outcome)
 }
 
 // reservedName matches names that Windows keeps for devices, such as NUL or

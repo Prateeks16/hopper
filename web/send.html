@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hopper: send a big file</title>
+  <meta name="description" content="Send big files live. No account, nothing stored.">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/send.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Hopper</h1>
+    <p>Send big files live. No account, nothing stored.</p>
+  </header>
+
+  <main>
+    <noscript><p class="card">Hopper needs JavaScript to send a file. Please turn it on and reload.</p></noscript>
+
+    <!-- First: choose a file. -->
+    <section id="pick" class="card">
+      <label id="drop-zone" class="drop-zone">
+        <input id="file-input" type="file" class="visually-hidden">
+        <span class="button">Choose a file</span>
+        <span class="drop-hint">or drop it here</span>
+      </label>
+      <p id="pick-problem" class="problem" role="alert" hidden></p>
+    </section>
+
+    <!-- Then: share the link and watch it go. send.js shows and hides the parts. -->
+    <section id="transfer" class="card" hidden>
+      <p class="file">
+        <strong id="file-name"></strong>
+        <span id="file-size"></span>
+      </p>
+
+      <div id="share">
+        <label for="link">Send this link to the other person</label>
+        <input id="link" type="text" readonly>
+        <div class="buttons">
+          <button id="copy" type="button" class="button">Copy link</button>
+          <button id="share-button" type="button" class="button secondary" hidden>Share</button>
+        </div>
+      </div>
+
+      <p id="state" class="state" role="status"></p>
+
+      <div id="progress" hidden>
+        <progress id="bar" max="100" value="0" aria-label="Sent so far"></progress>
+        <p class="numbers"><span id="amount"></span> <span id="speed"></span></p>
+      </div>
+
+      <p id="keep-open" class="hint">Keep this tab open, with the screen on, until the file is delivered.</p>
+
+      <div class="buttons">
+        <button id="again" type="button" class="button" hidden>Send again with a new link</button>
+        <button id="another" type="button" class="button secondary" hidden>Send another file</button>
+        <button id="cancel" type="button" class="button secondary">Cancel</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

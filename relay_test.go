@@ -7,7 +7,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -156,7 +158,13 @@ func get(t *testing.T, url string) *http.Response {
 func waitingCount(rl *relay) int {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	return len(rl.waiting)
+	count := 0
+	for _, rec := range rl.records {
+		if rec.state == stateWaiting {
+			count++
+		}
+	}
+	return count
 }
 
 // waitForWaiting pauses the test until exactly want senders are waiting.
@@ -579,22 +587,135 @@ func TestHTTP10IsRefused(t *testing.T) {
 	waitForReply(t, replies)
 }
 
-// After a receiver takes a transfer, its ID is free again. The old sender must
-// not be able to remove a newer transfer that uses the same ID.
-func TestRemoveLeavesNewerTransferAlone(t *testing.T) {
-	rl := newRelay(nil)
-	older := &transfer{id: "x", claimed: make(chan struct{})}
-	newer := &transfer{id: "x", claimed: make(chan struct{})}
-
-	rl.add(older)
-	rl.take("x")
-	rl.add(newer)
-
-	if rl.remove(older) {
-		t.Error("remove(older) = true, want false")
+// An ID works for one upload only. A browser may repeat an upload by itself when
+// the first one broke, and that must not bring a used link back to life.
+func TestUsedIDIsRefused(t *testing.T) {
+	// refused tries to use the ID again. Nothing may change because of that.
+	refused := func(t *testing.T, url, id, wantState string) {
+		t.Helper()
+		again := waitForReply(t, send(t.Context(), url+"/send/"+id, strings.NewReader("second")))
+		if again.status != http.StatusConflict {
+			t.Errorf("second upload: reply = %+v, want status 409", again)
+		}
+		checkStatus(t, url, id, http.StatusOK, wantState)
 	}
-	if got := rl.take("x"); got != newer {
-		t.Error("the newer transfer is gone")
+
+	t.Run("while the first is sending", func(t *testing.T) {
+		rl := newRelay(nil)
+		url := startServer(t, rl)
+		upload, uploadWriter := io.Pipe()
+		t.Cleanup(func() { uploadWriter.Close() })
+		replies := send(t.Context(), url+"/send/film", upload)
+		waitForWaiting(t, rl, 1)
+		go func() {
+			uploadWriter.Write([]byte("first"))
+			uploadWriter.Close()
+		}()
+		download := get(t, url+"/d/film")
+
+		// The server may or may not have passed everything on by now, so this
+		// only checks the refusal and that the first upload is not disturbed.
+		again := waitForReply(t, send(t.Context(), url+"/send/film", strings.NewReader("second")))
+		if again.status != http.StatusConflict {
+			t.Errorf("second upload: reply = %+v, want status 409", again)
+		}
+		if body, err := io.ReadAll(download.Body); string(body) != "first" || err != nil {
+			t.Errorf("received %q, error %v; want \"first\"", body, err)
+		}
+		if got := waitForReply(t, replies); got.status != http.StatusOK {
+			t.Errorf("first upload: reply = %+v, want status 200", got)
+		}
+	})
+
+	t.Run("after delivery", func(t *testing.T) {
+		rl := newRelay(nil)
+		url := startServer(t, rl)
+		replies := send(t.Context(), url+"/send/film", strings.NewReader("first"))
+		waitForWaiting(t, rl, 1)
+		io.Copy(io.Discard, get(t, url+"/d/film").Body)
+		waitForReply(t, replies)
+		refused(t, url, "film", "delivered")
+	})
+
+	t.Run("after the receiver left", func(t *testing.T) {
+		rl := newRelay(nil)
+		url := startServer(t, rl)
+		sender := dial(t, url, "PUT /send/film HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\n"+
+			strings.Repeat("a", 32<<10))
+		waitForWaiting(t, rl, 1)
+		get(t, url+"/d/film").Body.Close()
+		if response, _ := sender.response(t); response.StatusCode != http.StatusBadGateway {
+			t.Errorf("first upload: status = %d, want 502", response.StatusCode)
+		}
+		refused(t, url, "film", "failed")
+		if got := get(t, url+"/d/film").StatusCode; got != http.StatusNotFound {
+			t.Errorf("a used link gave status %d, want 404", got)
+		}
+	})
+
+	t.Run("after nobody came", func(t *testing.T) {
+		rl := newRelay(nil)
+		rl.maxWait = 20 * time.Millisecond
+		url := startServer(t, rl)
+		if got := waitForReply(t, send(t.Context(), url+"/send/film", strings.NewReader("first"))); got.status != http.StatusRequestTimeout {
+			t.Errorf("first upload: reply = %+v, want status 408", got)
+		}
+		refused(t, url, "film", "expired")
+	})
+}
+
+// Used IDs are forgotten after a while. Otherwise memory would grow for as long
+// as the server runs.
+func TestOldRecordsAreForgotten(t *testing.T) {
+	rl := newRelay(nil)
+	rl.keepOutcome = 50 * time.Millisecond
+
+	for i := range 100 {
+		id := fmt.Sprintf("old%d", i)
+		rl.add(&transfer{id: id, claimed: make(chan struct{})})
+		rl.take(id)
+		rl.finish(id, nil)
+	}
+	rl.add(&transfer{id: "running", claimed: make(chan struct{})})
+
+	recordCount := func() int {
+		rl.mu.Lock()
+		defer rl.mu.Unlock()
+		return len(rl.records)
+	}
+	deadline := time.Now().Add(testTimeout)
+	for recordCount() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("records = %d, want 1", recordCount())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// A transfer that has not ended is kept, however long it takes.
+	if _, state := rl.peek("running"); state != stateWaiting {
+		t.Errorf("the running transfer has state %q, want waiting", state)
+	}
+}
+
+// The ID is the secret part of the link, so it must not be in the log.
+func TestLogDoesNotContainID(t *testing.T) {
+	var output bytes.Buffer
+	normal := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(normal) })
+
+	rl := newRelay(nil)
+	url := startServer(t, rl)
+	replies := send(t.Context(), url+"/send/my-secret-id", strings.NewReader("data"))
+	waitForWaiting(t, rl, 1)
+	io.Copy(io.Discard, get(t, url+"/d/my-secret-id").Body)
+	waitForReply(t, replies)
+
+	log.SetOutput(normal) // nothing writes to output any more, so it is safe to read
+	if strings.Contains(output.String(), "my-secret-id") {
+		t.Errorf("the log contains the ID:\n%s", output.String())
+	}
+	if got := strings.Count(output.String(), "tag="+logTag("my-secret-id")); got != 2 {
+		t.Errorf("the tag is in %d log lines, want 2:\n%s", got, output.String())
 	}
 }
 
@@ -602,7 +723,7 @@ func TestFileNameIsMadeSafe(t *testing.T) {
 	rl := newRelay(nil)
 	url := startServer(t, rl)
 
-	for _, test := range []struct {
+	for i, test := range []struct {
 		query string // as written in the URL, so special characters are escaped
 		want  string
 	}{
@@ -628,9 +749,10 @@ func TestFileNameIsMadeSafe(t *testing.T) {
 		{"?name=", "download"},
 		{"", "download"},
 	} {
-		replies := send(t.Context(), url+"/send/name"+test.query, strings.NewReader("data"))
+		id := fmt.Sprintf("name%d", i) // an ID works only once
+		replies := send(t.Context(), url+"/send/"+id+test.query, strings.NewReader("data"))
 		waitForWaiting(t, rl, 1)
-		response := get(t, url+"/d/name")
+		response := get(t, url+"/d/"+id)
 		io.Copy(io.Discard, response.Body)
 		waitForReply(t, replies)
 

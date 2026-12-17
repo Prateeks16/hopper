@@ -67,10 +67,21 @@ func main() {
 // main so that the tests can use exactly the same routes.
 func routes(rl *relay) http.Handler {
 	mux := http.NewServeMux()
+
+	// The web pages (pages.go). A pattern that ends in "/" matches every path
+	// below it, so "GET /" would answer any unknown address with the send page.
+	// {$} means "the path ends here": only the bare "/" matches.
+	mux.HandleFunc("GET /{$}", handleSendPage)
+	mux.HandleFunc("GET /r/{id}", rl.handleReceivePage)
+	mux.HandleFunc("GET /status/{id}", rl.handleStatus)
+	mux.HandleFunc("GET /static/{file}", handleStatic)
+
+	// The file itself (relay.go).
+	mux.HandleFunc("PUT /send/{id}", rl.handleSend)
+	mux.HandleFunc("GET /d/{id}", rl.handleReceive)
+
 	mux.HandleFunc("GET /hello/{name}", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "Hi %s\n", r.PathValue("name"))
 	})
-	mux.HandleFunc("PUT /send/{id}", rl.handleSend)
-	mux.HandleFunc("GET /d/{id}", rl.handleReceive)
 	return mux
 }
