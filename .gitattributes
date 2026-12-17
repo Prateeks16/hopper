@@ -1,0 +1,2 @@
+# Keep Unix line endings in the working copy, as Go tools expect.
+* text=auto eol=lf
