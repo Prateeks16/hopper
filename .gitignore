@@ -1,0 +1,13 @@
+# Built programs
+*.exe
+hopper
+
+# Test binaries and coverage output
+*.test
+*.out
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
