@@ -2,7 +2,7 @@
 
 Send a large file to someone with a link. The file streams live from the sender, through a small Go server, to the receiver. The server never stores it.
 
-> **Status: early.** You can send and receive from a web page, tested on one computer. It is not ready to run on the internet yet. See [Roadmap](#roadmap).
+> **Status:** The live relay, web pages, and server limits are ready for a small public pilot. See the [deployment guide](deploy/DEPLOY.md) for the HTTPS setup and checks to run on the VM.
 
 ## How it works
 
@@ -14,7 +14,7 @@ sender  --PUT /send/{id}-->  server (io.Pipe, nothing stored)  --GET /d/{id}--> 
 2. The receiver opens the link, `/r/{id}`, and presses Download. The bytes go straight from the sender's upload into the receiver's download.
 3. Memory use stays flat whatever the file size: a 3 GB transfer used about 12 MB.
 
-If either side drops out, the other gets an error. A broken download never looks like a complete file.
+If either side drops out or stalls during the copy, the other gets an error. A broken download reports an error to the client.
 
 ## Try it
 
@@ -30,13 +30,26 @@ Open <http://localhost:8080> in a browser:
 2. Copy the link and give it to the other person. On this computer, open it in a second window.
 3. Keep the page open. The file starts moving when the other person presses Download.
 
-Each link works once. The link page itself can be opened any number of times, so the previews that chat apps make do not use it up.
+Each link works once. Opening the link page leaves the file available, including when a chat app opens the page to make a preview.
 
 The server listens on `localhost:8080`, so only your own computer can reach it. Use `-addr` to change that: `go run . -addr :8080` also lets in other devices on your network, such as your phone. Open the page at your computer's network address then, because the link is made from the address you opened.
 
 `go build` makes a single program with the web pages inside it.
 
-### From the command line
+## Server flags
+
+| Flag | Default | What it controls |
+|---|---|---|
+| `-addr` | `localhost:8080` | Address to listen on. |
+| `-idle` | `2m` | How long the file copy waits for a read or write to make progress. The sender can still wait up to 10 minutes for a receiver to arrive. |
+| `-max-transfers` | `20` | Total slots for waiting and running transfers. |
+| `-max-transfers-per-ip` | `5` | Waiting and running transfer slots per public IPv4 address or IPv6 /64. |
+| `-max-file-size` | `0` | Maximum file size in bytes. Zero allows files of any size. |
+| `-trust-proxy` | `false` | Use the last `X-Forwarded-For` address from a loopback peer. Enable it with Caddy on the same machine and bind Hopper to `127.0.0.1`. |
+
+Each public IPv4 address or IPv6 /64 gets 60 upload attempts per UTC hour, 120 page, static, and download requests per minute, and a separate allowance of 600 status requests per minute. A sending tab uses about 60 status requests per minute. People behind the same public IPv4 address or on the same IPv6 /64 share the quotas and transfer slots.
+
+## From the command line
 
 Send a file. The command waits until someone receives it:
 
@@ -62,20 +75,23 @@ On Windows PowerShell, type `curl.exe` instead of `curl`.
 | `GET /r/{id}` | The page for receiving it: file name, size and a Download button. It does not use up the transfer. 404 if no sender is waiting with this ID. |
 | `GET /status/{id}` | How the transfer is doing, for example `{"state":"waiting"}`. See the list of states below. 404 with `{"state":"unknown"}` if the ID is not known. |
 | `GET /static/{file}` | Styles, scripts and the icon. |
+| `GET /healthz` | Returns `200` and `ok` without using a rate-limit allowance. |
 | `PUT /send/{id}?name=<file name>` | Upload a file. `id` is 1 to 64 letters, digits, `-` or `_`. `name` is optional and is made safe before use. Waits up to 10 minutes for a receiver. Each ID works for one upload only. |
 | `GET /d/{id}` | Download the file. Each upload can be downloaded once. |
 
-Status codes of `PUT /send` and `GET /d`:
+Status codes for uploads, downloads, and pages:
 
 | Status | Meaning |
 |---|---|
 | 200 | Done |
 | 400 | Bad ID, or the upload broke off |
 | 404 | No sender is waiting with this ID |
-| 408 | No receiver came within 10 minutes |
+| 408 | No receiver came within 10 minutes, or the upload stalled during the copy |
 | 409 | This ID is in use, or was used in the last hour. Choose a new one. |
-| 502 | The receiver left before the end |
-| 503 | The server is shutting down |
+| 413 | The upload exceeds the configured file size limit |
+| 429 | This client has used its request allowance or filled its transfer slots. Quota responses include `Retry-After` in seconds. For slots, wait for a transfer from the same IP or prefix to finish. |
+| 502 | The receiver left or the download stalled |
+| 503 | The server is shutting down or all transfer slots are busy |
 | 505 | HTTP/1.1 or newer is required |
 
 States in `GET /status/{id}`. The final states can be read for one hour after the end, unless the server restarts:
@@ -85,7 +101,7 @@ States in `GET /status/{id}`. The final states can be read for one hour after th
 | `waiting` | No receiver yet |
 | `sending` | A receiver is downloading |
 | `delivered` | Final: every byte was passed on |
-| `failed` | Final: the receiver left before the end |
+| `failed` | Final: the receiver left, the copy stalled, or a streaming upload exceeded the size limit |
 | `cancelled` | Final: the sender left before the end |
 | `expired` | Final: no receiver came within 10 minutes |
 | `stopped` | Final: the server was shutting down |
@@ -97,7 +113,7 @@ go vet ./...
 go test ./...
 ```
 
-The tests cover normal transfers and what happens when either side disconnects or pauses, uploads are refused, or file names are unsafe. They also check that opening the link does not use up the file.
+The tests cover transfers, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available.
 
 ## Learning from the code
 
@@ -107,8 +123,8 @@ Hopper is also a project for learning Go. [LEARNING.md](LEARNING.md) explains wh
 
 - [x] **Step 1:** live transfer through the server, on one computer
 - [x] **Step 2:** a web page to send and receive, with no install
-- [ ] **Step 3:** resume after a dropped connection
-- [ ] **Step 4:** run on the internet, with HTTPS and idle time limits
+- [x] **Step 4:** public server limits and an HTTPS deployment guide
+- [ ] **Next (step 3):** resume after a dropped connection
 
 Later: direct device-to-device transfers, and links that still work when the sender is offline.
 

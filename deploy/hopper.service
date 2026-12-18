@@ -1,0 +1,27 @@
+[Unit]
+Description=Hopper live file relay
+After=network.target
+
+[Service]
+User=hopper
+Group=hopper
+ExecStart=/usr/local/bin/hopper -addr 127.0.0.1:8080 -trust-proxy
+Restart=on-failure
+RestartSec=2s
+# Hopper gives active transfers ten seconds to finish after SIGTERM.
+TimeoutStopSec=15s
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

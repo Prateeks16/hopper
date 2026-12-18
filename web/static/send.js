@@ -12,20 +12,19 @@ const SPEED_SAMPLES = 6; // one per second, so the speed covers the last 5 secon
 // final states in relay.go.
 const ENDINGS = {
   delivered: "Delivered. You can close this tab.",
-  failed: "The other person's download stopped before the end. Please send the file again.",
+  failed: "The transfer stopped before the file arrived. Please send the file again.",
   cancelled:
     "The upload was interrupted. Check your connection, and that the file has not been moved or changed. Then send it again.",
   expired: "Nobody started the download within 10 minutes, so the link has expired.",
   stopped: "Hopper is restarting. Please wait a minute and send the file again.",
 };
 
-// The same endings, as the status codes that PUT /send/{id} answers with.
-const ENDING_FOR_CODE = {
-  200: "delivered",
-  400: "cancelled",
-  408: "expired",
-  502: "failed",
-  503: "stopped",
+const UPLOAD_ERRORS = {
+  400: ENDINGS.cancelled,
+  408: ENDINGS.expired,
+  413: "This file is larger than Hopper allows. Choose a smaller file.",
+  502: ENDINGS.failed,
+  503: "Hopper is busy or restarting. Please try again in a minute.",
 };
 
 const byId = (id) => document.getElementById(id);
@@ -61,16 +60,7 @@ function startTransfer(file) {
   xhr.upload.onprogress = (event) => {
     transfer.loaded = event.loaded;
   };
-  xhr.onload = () => {
-    const ending = ENDING_FOR_CODE[xhr.status];
-    if (ending) {
-      endTransfer(transfer, ENDINGS[ending], ending === "delivered");
-    } else if (xhr.status === 409) {
-      explainInterruption(transfer);
-    } else {
-      endTransfer(transfer, `Something went wrong (code ${xhr.status}). Please send the file again.`, false);
-    }
-  };
+  xhr.onload = () => finishUpload(transfer);
   xhr.onerror = () => explainInterruption(transfer);
   xhr.send(file);
 
@@ -78,6 +68,40 @@ function startTransfer(file) {
   transfer.timer = setInterval(() => tick(transfer), TICK);
   tick(transfer);
   keepScreenOn(transfer);
+}
+
+function finishUpload(transfer) {
+  const xhr = transfer.xhr;
+  if (xhr.status === 409) {
+    explainInterruption(transfer);
+    return;
+  }
+  if (xhr.status === 200) {
+    endTransfer(transfer, ENDINGS.delivered, true);
+    return;
+  }
+  endTransfer(transfer, uploadError(xhr), false);
+}
+
+function uploadError(xhr) {
+  if (xhr.status === 408 && xhr.responseText.trim() === "upload stalled") {
+    return "The upload stalled. Check your connection and send the file again.";
+  }
+  if (xhr.status === 429) {
+    if (xhr.responseText.trim() === "too many transfers from this IP") {
+      return "Too many transfers are running or waiting on this connection. Try again after one finishes.";
+    }
+    const wait = xhr.getResponseHeader("Retry-After");
+    if (!/^[1-9][0-9]*$/.test(wait)) {
+      return "Too many upload attempts. Please try again later.";
+    }
+    const seconds = Number(wait);
+    const delay = seconds > 90
+      ? `about ${Math.round(seconds / 60)} minutes`
+      : `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+    return `Too many upload attempts. Try again in ${delay}.`;
+  }
+  return UPLOAD_ERRORS[xhr.status] ?? `Something went wrong (code ${xhr.status}). Please send the file again.`;
 }
 
 function endTransfer(transfer, message, delivered) {

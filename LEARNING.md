@@ -1,6 +1,6 @@
 # Hopper, step 1: a live transfer
 
-This guide has two parts. Step 1 is the engine that moves the file. [Step 2](#step-2-the-web-page) is the web page on top of it.
+Step 1 is the engine that moves the file. [Step 2](#step-2-the-web-page) is the web page on top of it. [Step 4](#step-4-getting-ready-for-the-internet) adds limits and a way to deploy it.
 
 One person uploads a file to the server under an ID, and another person downloads it with the same ID. Both are online at the same time, and the server passes the bytes straight from one to the other. It never writes the file to disk and never holds the whole file in memory, so a 10 GB file costs no more memory than a 10 KB one.
 
@@ -27,8 +27,8 @@ The map is only for finding each other. The bytes go through the pipe.
 
 1. **`main.go`**: how the server starts, which URL goes to which function, and how it stops.
 2. **`relay.go`**, from top to bottom: first the two types (`transfer` and `relay`), then `add`, `take`, `giveUp` and `finish`, which use the map. (`record` and `peek` belong to step 2.)
-3. **`handleSend`**, and the two functions it calls: `waitForReceiver` and `sendBody`.
-4. **`handleReceive`** and `receiveBody`. Keep `sendBody` next to them, because the two run at the same time. The bytes go through the pipe, and the result comes back through the `received` channel.
+3. **`handleSend`** and `waitForReceiver` in **`relay.go`**, then `sendBody` in **`stream.go`**.
+4. **`handleReceive`** in **`relay.go`**, then `receiveBody` in **`stream.go`**. Read both copy functions together. They run at the same time. The bytes go through the pipe, and the result comes back through the `received` channel.
 5. **`refuseUpload`**: why saying "no" to an upload takes more than one line.
 6. **`relay_test.go`**: start with `TestFileArrivesUnchanged`, then `TestReceiverLeavesWhileSenderIsPaused`. Each test shows one promise the server makes.
 
@@ -40,19 +40,19 @@ Everything is in one package (`main`), because the program is small and this way
 |---|---|---|
 | Handler and route | A function that answers one kind of request | `routes` in `main.go` |
 | Path value | The `{id}` part of the URL | `handleSend`, `handleReceive` |
-| Goroutine | A function running at the same time as others | `go func()` in `main` and `sendBody`; net/http starts one per connection |
+| Goroutine | A function running at the same time as others | `main.go` and `sendBody` in `stream.go` |
 | Channel | A way for goroutines to send values or signals | `claimed` and `received` in `transfer` |
 | `select` | Wait until one of several channels is ready; if several are, Go picks one at random | `waitForReceiver`, `main` |
 | Mutex | A lock, so only one goroutine uses the map at a time | `relay`, `add`, `take`, `finish` |
 | `defer` | Run this when the function returns | `add`, `take`, `finish`, `main` |
 | Pipe | Connects a writer to a reader and stores nothing | created in `handleSend` |
-| `io.Copy` | Streams from a reader to a writer (see below) | `sendBody`, `receiveBody` |
-| Interface | Any type with the right methods fits, such as `io.Reader` | `body io.Reader` in `sendBody`; `endless` in the tests |
+| `io.Copy` | Streams from a reader to a writer (see below) | `sendBody`, `receiveBody` in `stream.go` |
+| Interface | Any type with the right methods fits, such as `io.Reader` | `uploadReader` in `stream.go`; `endless` in the tests |
 | Context | Tells running code that it is time to give up | `r.Context()` in `waitForReceiver`; `main` |
-| `context.AfterFunc` | Call a function when a context is cancelled | `receiveBody` |
-| Deadline | Makes a read fail after a set time, so it cannot wait forever | `sendBody`, `refuseUpload` |
+| `context.AfterFunc` | Call a function when a context is cancelled | `receiveBody` in `stream.go` |
+| Deadline | Makes a read or write fail after a set time, so it cannot wait forever | `stream.go` and `refuseUpload` |
 | Ticker and timeout | A signal every few seconds, or once after a while | `waitForReceiver` |
-| Named errors, `%w`, `errors.Is` | Label an error, then check for the label | top of `relay.go`, `sendBody`, `replyToSender` |
+| Named errors | Give different failures names the code can check | top of `relay.go`, `replyToSender` |
 | `panic` with `http.ErrAbortHandler` | Break the connection on purpose | `handleReceive` |
 | Method | A function that belongs to a type: `func (rl *relay) ...` | most of `relay.go` |
 | Table test | One test run over a list of cases | `TestFileNameIsMadeSafe` |
@@ -119,10 +119,8 @@ Things to try:
 - **Both must be online.** Nothing is stored, and a sender waits 10 minutes at most.
 - **The first visit to `/d/{id}` uses it up.** Chat apps often open a link to make a preview, and that would take the file. Step 2 solves this: people share the `/r/{id}` page, which has a download button.
 - **IDs can be guessed if you choose them yourself.** Whoever asks for `test1` first gets the file. The web page from step 2 makes a long random ID for each transfer, which nobody can guess. But the server still accepts a weak ID from curl, so use a random one there too once it is online.
-- **A frozen connection can hang.** If one side stalls but stays connected, the other waits with it, because there is no limit on idle time yet.
 - **"Sent" does not mean "saved".** The sender sees `sent ... bytes` once the server has written and flushed the last byte to the receiver's connection. The server cannot know if the receiver's computer got it or saved the file.
-- **The heartbeat is not tested behind a proxy.** While a sender waits, the server sends a `102` reply every 5 seconds. Proxies such as nginx and Cloudflare treat these in their own ways: nginx may not accept them, and it collects the whole upload first by default, while Cloudflare expects a final reply about 2 minutes after a `102`. Test this again before putting the server behind one.
-- **Only this computer can connect,** and there is no encryption (HTTPS) yet. Both come with deployment.
+- **Wait for the heartbeat check when deploying.** While a sender waits, Hopper sends a `102` reply every 5 seconds. The [deployment guide](deploy/DEPLOY.md#check-after-deploy) shows how to check that Caddy forwards it.
 
 # Step 2: the web page
 
@@ -341,3 +339,138 @@ Start the server with `go run .` and open `http://localhost:8080`. Pick a large 
 - **The log does not show IDs.** The ID is the key to the file, and a log can be read by others. The log shows a short tag made from the ID instead (see `logTag`).
 - **Phones are strict.** If the sender's phone locks, or the browser is in the background for a while, the phone may stop the upload, and both people have to start again. Hopper asks the phone to keep the screen on, but the phone only allows that over HTTPS, which comes with step 4. The Share button needs HTTPS too.
 - **100% comes last.** The page stops at 99% until the server confirms that everything was passed on.
+
+# Step 4: getting ready for the internet
+
+Hopper now ends a transfer when the sender stops sending or the receiver stops reading for too long. It puts a cap on transfer slots and gives each client separate allowances for uploads, pages, and status checks. You can also set a maximum file size and use `/healthz` to check if the server is up. The [deploy guide](deploy/DEPLOY.md) shows how to put Caddy in front for HTTPS and use systemd to keep Hopper running.
+
+## What to read, in this order
+
+1. **`main.go`** for the flags, server settings, and shutdown signal.
+2. **`stream.go`** with **`relay.go`** open next to it. The pipe is the same pipe from step 1. The upload and download now have deadlines at the socket ends.
+3. **`limit.go`** for the three request counters and the check that decides whose IP is counted.
+4. **`stream_test.go`** and **`limit_test.go`** for examples of a stalled side and a quota that resets.
+
+## New Go ideas
+
+Use a fresh `main.go` for each example, as in step 2.
+
+### 1. A deadline for the next network operation
+
+Think of calling someone and deciding how long you will wait for an answer each time you ask a question. Every question gets its own chance. Here the deadline has already passed, so flushing the response to the connection fails right away.
+
+```go
+package main
+import (
+	"net/http"
+	"net/http/httptest"
+	"time"
+)
+func main() {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := http.NewResponseController(w)
+		c.SetWriteDeadline(time.Now().Add(-time.Second))
+		println("flush failed:", c.Flush() != nil)
+	}))
+	defer s.Close()
+	http.Get(s.URL)
+}
+```
+
+```text
+flush failed: true
+```
+
+**In Hopper:** `uploadReader.Read` and `downloadWriter.Write` in `stream.go` set a fresh deadline before each operation. The download also flushes under the deadline because a buffered write might never reach the socket. Each side clears its deadline when the operation finishes. If either side stalls, the pipe carries the failure to the other side.
+
+### 2. A fixed window for counting requests
+
+Imagine getting a fresh set of tickets every minute. Once you have used all your tickets, wait for the next minute. The example gives one ticket each minute and uses made-up times so there is no waiting.
+
+```go
+package main
+import "time"
+
+func main() {
+	used := map[string]int{}
+	var minute time.Time
+	for _, second := range []int64{0, 1, 60} {
+		start := time.Unix(second, 0).Truncate(time.Minute)
+		if start != minute {
+			used, minute = map[string]int{}, start
+		}
+		used["192.0.2.1"]++
+		println("allowed:", used["192.0.2.1"] <= 1)
+	}
+}
+```
+
+```text
+allowed: true
+allowed: false
+allowed: true
+```
+
+**In Hopper:** `retryAfter` in `limit.go` holds a mutex while it checks or updates the counter. It throws away the old map on the first request of the new window. Each client gets 60 upload attempts per hour, 120 page and download requests per minute, and 600 status checks per minute. Separate counters let people open a download page while other tabs check their uploads. A quota refusal includes how many more seconds to wait.
+
+Think of the transfer cap like seats in a shared room. There are 20 seats, and `-max-transfers-per-ip` gives each client up to 5 by default. In `relay.go`, `add` checks both limits while it holds the lock and `end` gives the seat back. People behind the same public IPv4 address share those seats and request allowances. For IPv6, Hopper counts the first 64 bits as one client, because a device can choose many addresses with the same prefix. If a request counter map fills up, Hopper keeps counting the clients it already knows and admits newcomers without adding entries. The transfer slot limits still apply.
+
+### 3. Read at most N bytes from a request
+
+Imagine a conveyor belt that only accepts four items for an order. When the fifth arrives, the belt stops and tells you the order was too large.
+
+```go
+package main
+
+import (
+	"io"
+	"net/http"
+	"strings"
+)
+
+func main() {
+	body := io.NopCloser(strings.NewReader("hello"))
+	limited := http.MaxBytesReader(nil, body, 4)
+	text, err := io.ReadAll(limited)
+	println(string(text))
+	println(err.Error())
+}
+```
+
+```text
+hell
+http: request body too large
+```
+
+**In Hopper:** `handleSend` can refuse a declared size straight away. For a file without a declared size, `sendBody` wraps the request in `MaxBytesReader` and passes the bytes to the pipe as they arrive. The size error cuts the download short and gives the uploader a `413`.
+
+### 4. Shut down when the operating system asks
+
+The operating system sends a signal to ask a program to stop. Go can turn that signal into the same kind of context cancellation the relay already uses.
+
+```go
+package main
+import (
+	"context"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	println("waiting for a stop signal")
+	<-ctx.Done()
+	println("time to shut down")
+}
+```
+
+On Windows, build with `go build -o signal-demo.exe main.go`, run `.\signal-demo.exe`, and press Ctrl+C or Ctrl+Break. On Linux you can also send `kill -TERM <pid>` from a second terminal.
+
+```text
+waiting for a stop signal
+time to shut down
+```
+
+**In Hopper:** `main` listens for Ctrl+C and for SIGTERM from systemd. It tells still-waiting senders that the server is stopping, closes the listener, and gives running transfers up to 10 seconds to finish.

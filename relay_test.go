@@ -714,8 +714,8 @@ func TestLogDoesNotContainID(t *testing.T) {
 	if strings.Contains(output.String(), "my-secret-id") {
 		t.Errorf("the log contains the ID:\n%s", output.String())
 	}
-	if got := strings.Count(output.String(), "tag="+logTag("my-secret-id")); got != 2 {
-		t.Errorf("the tag is in %d log lines, want 2:\n%s", got, output.String())
+	if got := strings.Count(output.String(), "tag="+logTag("my-secret-id")); got != 1 {
+		t.Errorf("the tag is in %d log lines, want 1:\n%s", got, output.String())
 	}
 }
 

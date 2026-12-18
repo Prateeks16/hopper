@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -9,6 +8,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,6 +18,10 @@ import (
 )
 
 const (
+	defaultIdle              = 2 * time.Minute
+	defaultMaxTransfers      = 20
+	defaultMaxTransfersPerIP = 5
+
 	// maxWait is how long a sender may wait for a receiver to show up.
 	maxWait = 10 * time.Minute
 
@@ -34,11 +38,14 @@ const (
 	drainTime = time.Second
 )
 
-// The ways a transfer can fail. Giving each one a name lets other code test
-// for it with errors.Is instead of comparing message text.
+// The ways a transfer can fail. Giving each one a name lets other code check
+// which failure occurred without comparing message text.
 var (
 	errSenderLeft   = errors.New("sender disconnected")
 	errReceiverLeft = errors.New("receiver disconnected")
+	errSenderIdle   = errors.New("upload stalled")
+	errReceiverIdle = errors.New("download stalled")
+	errFileTooLarge = errors.New("file exceeds server size limit")
 	errNoReceiver   = errors.New("no receiver arrived in time")
 	errStopping     = errors.New("server is shutting down")
 )
@@ -49,8 +56,9 @@ var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // Messages that both handlers use.
 const (
-	badID      = "ID must be 1 to 64 letters, digits, - or _"
-	needHTTP11 = "HTTP/1.1 or newer is required"
+	badID            = "ID must be 1 to 64 letters, digits, - or _"
+	needHTTP11       = "HTTP/1.1 or newer is required"
+	tooManyTransfers = "too many transfers from this IP"
 )
 
 // The states of a transfer. It only ever moves forward: from waiting to sending
@@ -62,7 +70,7 @@ const (
 
 	// The final states.
 	stateDelivered = "delivered" // every byte was passed on
-	stateFailed    = "failed"    // the receiver left before the end
+	stateFailed    = "failed"    // receiver left, a stall occurred or the file was too big
 	stateCancelled = "cancelled" // the sender left before the end
 	stateExpired   = "expired"   // no receiver came in time
 	stateStopped   = "stopped"   // the server was shutting down
@@ -70,14 +78,14 @@ const (
 
 // finalState picks the final state that fits the way a transfer ended.
 func finalState(err error) string {
-	switch {
-	case err == nil:
+	switch err {
+	case nil:
 		return stateDelivered
-	case errors.Is(err, errReceiverLeft):
+	case errReceiverLeft, errSenderIdle, errReceiverIdle, errFileTooLarge:
 		return stateFailed
-	case errors.Is(err, errNoReceiver):
+	case errNoReceiver:
 		return stateExpired
-	case errors.Is(err, errStopping):
+	case errStopping:
 		return stateStopped
 	default:
 		return stateCancelled
@@ -86,9 +94,10 @@ func finalState(err error) string {
 
 // transfer is one file on its way from a sender to a receiver.
 type transfer struct {
-	id   string
-	name string // file name offered to the receiver, already made safe
-	size int64  // in bytes, or -1 if the sender did not say
+	id     string
+	name   string     // file name offered to the receiver, already made safe
+	size   int64      // in bytes, or -1 if the sender did not say
+	client netip.Addr // sender's IPv4 address or IPv6 /64, used to return the slot
 
 	// The two ends of one pipe. Bytes written to writer come out of reader.
 	// A pipe stores nothing: each Write waits until a Read has taken the
@@ -131,10 +140,21 @@ type relay struct {
 	// it, use the map, unlock it.
 	//
 	// The habit is to put the mutex directly above what it protects.
-	mu      sync.Mutex
-	records map[string]*record // by ID
+	mu             sync.Mutex
+	records        map[string]*record // by ID
+	active         int                // senders waiting or in the middle of a copy
+	activeByClient map[netip.Addr]int
 
 	stopping <-chan struct{} // closed when the server begins to shut down
+
+	idle              time.Duration
+	maxTransfers      int
+	maxTransfersPerIP int
+	maxFileSize       int64
+	trustProxy        bool
+	uploadLimit       *rateLimit
+	pageLimit         *rateLimit
+	statusLimit       *rateLimit
 
 	// Copies of the constants above. They are fields so that tests can use
 	// much shorter times.
@@ -145,28 +165,43 @@ type relay struct {
 
 func newRelay(stopping <-chan struct{}) *relay {
 	return &relay{
-		records:        make(map[string]*record),
-		stopping:       stopping,
-		maxWait:        maxWait,
-		heartbeatEvery: heartbeatEvery,
-		keepOutcome:    keepOutcome,
+		records:           make(map[string]*record),
+		activeByClient:    make(map[netip.Addr]int),
+		stopping:          stopping,
+		idle:              defaultIdle,
+		maxTransfers:      defaultMaxTransfers,
+		maxTransfersPerIP: defaultMaxTransfersPerIP,
+		uploadLimit:       newRateLimit(60, time.Hour),
+		pageLimit:         newRateLimit(120, time.Minute),
+		statusLimit:       newRateLimit(600, time.Minute),
+		maxWait:           maxWait,
+		heartbeatEvery:    heartbeatEvery,
+		keepOutcome:       keepOutcome,
 	}
 }
 
-// The next six methods are the only code that touches the map. Each holds the
+// The next six methods are the only code that touches these maps. Each holds the
 // lock for a moment, never while waiting for the network.
 
-// add puts a new transfer on the list. It reports false if the ID is in use or
-// was used in the last hour.
-func (rl *relay) add(t *transfer) bool {
+// add checks the ID and both slot limits under the same lock. Requests
+// arriving together cannot claim more slots than either limit allows.
+func (rl *relay) add(t *transfer) int {
 	rl.mu.Lock()
 	defer rl.mu.Unlock() // defer runs this when the function returns, on any path
 
 	if _, exists := rl.records[t.id]; exists {
-		return false
+		return http.StatusConflict
+	}
+	if rl.activeByClient[t.client] >= rl.maxTransfersPerIP {
+		return http.StatusTooManyRequests
+	}
+	if rl.active >= rl.maxTransfers {
+		return http.StatusServiceUnavailable
 	}
 	rl.records[t.id] = &record{state: stateWaiting, transfer: t}
-	return true
+	rl.active++
+	rl.activeByClient[t.client]++
+	return http.StatusOK
 }
 
 // take finds a waiting transfer and marks it as sending in one locked step. If
@@ -208,7 +243,13 @@ func (rl *relay) finish(id string, err error) {
 // end writes down how a transfer ended, and keeps that note for a while. The
 // caller must hold the lock.
 func (rl *relay) end(id string, err error) {
+	client := rl.records[id].transfer.client
 	rl.records[id] = &record{state: finalState(err)}
+	rl.active--
+	rl.activeByClient[client]--
+	if rl.activeByClient[client] == 0 {
+		delete(rl.activeByClient, client)
+	}
 
 	// AfterFunc is like setting an alarm: it runs our function later, in its own
 	// goroutine. Every note gets its own alarm, so old ones never pile up.
@@ -248,23 +289,36 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if rl.maxFileSize > 0 && r.ContentLength > rl.maxFileSize {
+		refuseUpload(w, errFileTooLarge.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+
 	reader, writer := io.Pipe()
 	t := &transfer{
 		id:       id,
 		name:     safeFileName(r.URL.Query().Get("name")),
 		size:     r.ContentLength,
+		client:   clientKey(clientIP(r, rl.trustProxy)),
 		writer:   writer,
 		reader:   reader,
 		claimed:  make(chan struct{}),
 		received: make(chan error, 1),
 	}
-	if !rl.add(t) {
+	switch rl.add(t) {
+	case http.StatusConflict:
 		refuseUpload(w, "this ID is in use or was used before, choose a new one", http.StatusConflict)
+		return
+	case http.StatusTooManyRequests:
+		w.Header().Set("Cache-Control", "no-store")
+		refuseUpload(w, tooManyTransfers, http.StatusTooManyRequests)
+		return
+	case http.StatusServiceUnavailable:
+		refuseUpload(w, "too many transfers right now", http.StatusServiceUnavailable)
 		return
 	}
 
 	started := time.Now()
-	log.Printf("transfer start: tag=%s size=%d", logTag(id), t.size)
 
 	// If waiting failed, end the transfer and tell the sender why. But a receiver
 	// may have claimed it at that very moment. Then giveUp reports false, and we
@@ -275,8 +329,7 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	started = time.Now() // from here on, count sending time and not waiting time
-	sent, err := sendBody(w, r, t)
+	sent, err := rl.sendBody(w, r, t)
 	rl.finish(id, err)
 	logEnd(t, sent, started, err)
 	replyToSender(w, sent, err)
@@ -288,6 +341,7 @@ func (rl *relay) waitForReceiver(w http.ResponseWriter, r *http.Request, t *tran
 	timeout := time.After(rl.maxWait)
 	heartbeat := time.NewTicker(rl.heartbeatEvery)
 	defer heartbeat.Stop()
+	control := http.NewResponseController(w)
 
 	for {
 		// select waits until one of these channels is ready and runs its case.
@@ -303,7 +357,9 @@ func (rl *relay) waitForReceiver(w http.ResponseWriter, r *http.Request, t *tran
 			// sender is gone the write fails, and net/http then cancels the
 			// request's context, which triggers the next case. It can take two
 			// heartbeats, as the first write after they left may still succeed.
+			control.SetWriteDeadline(time.Now().Add(rl.idle))
 			w.WriteHeader(http.StatusProcessing)
+			control.SetWriteDeadline(time.Time{})
 
 		case <-r.Context().Done():
 			// A context tells running code when to give up. Each request has
@@ -319,60 +375,18 @@ func (rl *relay) waitForReceiver(w http.ResponseWriter, r *http.Request, t *tran
 	}
 }
 
-// sendBody copies the upload into the pipe and returns the number of bytes
-// copied. It returns a nil error only if all of them were passed on to the
-// receiver's connection.
-func sendBody(w http.ResponseWriter, r *http.Request, t *transfer) (int64, error) {
-	// The copying runs in its own goroutine, because it can get stuck: if the
-	// sender pauses, it waits for bytes that may never come. This function
-	// stays free to notice that the receiver has left, and to stop the copying.
-	var sent int64
-	copied := make(chan struct{})
-	go func() {
-		defer close(copied)
-
-		// io.Copy moves the data through a small buffer. The pipe holds it back
-		// until the receiver has taken each piece, so bytes do not pile up.
-		n, err := io.Copy(t.writer, r.Body)
-		sent = n
-
-		// Copy fails if the receiver closed the pipe (errReceiverLeft) or if
-		// the upload broke off. Label the second kind, but keep the details.
-		if err != nil && !errors.Is(err, errReceiverLeft) {
-			err = fmt.Errorf("%w: %v", errSenderLeft, err)
-		}
-
-		// Closing the pipe tells the receiver that no more bytes will come.
-		// With a nil error they see a normal end of file. With any other error
-		// they see that error, so half a file is never mistaken for a whole one.
-		t.writer.CloseWithError(err)
-	}()
-
-	// The receiver's handler reports exactly once, however the transfer ends.
-	// If the upload broke off, it learns that from the pipe and reports it here.
-	err := <-t.received
-	if err != nil {
-		// The goroutine may still be waiting for the sender's next bytes. A
-		// deadline of "now" makes that read fail at once.
-		http.NewResponseController(w).SetReadDeadline(time.Now())
-	}
-
-	// Always wait for the goroutine: it uses r.Body, which is only valid until
-	// the handler returns. After this line it is also safe to read sent.
-	<-copied
-	return sent, err
-}
-
 // replyToSender ends the sender's request with a status that fits the outcome.
 func replyToSender(w http.ResponseWriter, sent int64, err error) {
-	switch {
-	case err == nil:
+	switch err {
+	case nil:
 		fmt.Fprintf(w, "sent %d bytes\n", sent)
-	case errors.Is(err, errNoReceiver):
+	case errNoReceiver, errSenderIdle:
 		refuseUpload(w, err.Error(), http.StatusRequestTimeout)
-	case errors.Is(err, errStopping):
+	case errFileTooLarge:
+		refuseUpload(w, err.Error(), http.StatusRequestEntityTooLarge)
+	case errStopping:
 		refuseUpload(w, err.Error(), http.StatusServiceUnavailable)
-	case errors.Is(err, errReceiverLeft):
+	case errReceiverLeft, errReceiverIdle:
 		refuseUpload(w, err.Error(), http.StatusBadGateway)
 	default:
 		// The upload broke off, so most likely nobody is there to read this.
@@ -441,7 +455,7 @@ func (rl *relay) handleReceive(w http.ResponseWriter, r *http.Request) {
 		header.Set("Content-Length", strconv.FormatInt(t.size, 10))
 	}
 
-	err := receiveBody(w, r, t)
+	err := rl.receiveBody(w, r, t)
 	t.received <- err
 	if err != nil {
 		// A normal return would tell net/http that the response is complete.
@@ -452,46 +466,10 @@ func (rl *relay) handleReceive(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// receiveBody copies the file out of the pipe into the response.
-func receiveBody(w http.ResponseWriter, r *http.Request, t *transfer) error {
-	// If the sender pauses, the copy below waits inside the pipe and would not
-	// notice that the receiver has left. But the receiver's context is cancelled
-	// when they disconnect. AfterFunc calls our function at that moment, and
-	// closing the pipe ends the wait. stop removes the hook when we are done.
-	stop := context.AfterFunc(r.Context(), func() {
-		t.reader.CloseWithError(errReceiverLeft)
-	})
-	defer stop()
-
-	n, err := io.Copy(w, t.reader)
-	if n == t.size {
-		// The receiver was given every byte. They may disconnect right after the
-		// last one, before we see the end of the pipe. That is not a failure.
-		err = nil
-	}
-	if err == nil {
-		// net/http collects small writes in a buffer. Flush sends what is left
-		// in it, so a failure shows up here and not after we reported success.
-		err = http.NewResponseController(w).Flush()
-	}
-
-	// An error that did not come from the sender's end means that the receiver
-	// has left.
-	if err != nil && !errors.Is(err, errSenderLeft) {
-		err = errReceiverLeft
-	}
-
-	// Closing our end makes the sender's next Write fail, so their upload stops
-	// instead of waiting forever for someone to read it.
-	t.reader.CloseWithError(err)
-	return err
-}
-
 // logTag gives a transfer a short name for the log. The ID itself must stay out
 // of the log, because it is the secret part of the link: whoever reads it could
 // take the file. SHA-256 works in one direction only. The same ID always gives the
-// same tag, so the lines of one transfer can be matched up, but nobody can work
-// out a random ID from its tag.
+// same tag, but nobody can work out a random ID from its tag.
 func logTag(id string) string {
 	hash := sha256.Sum256([]byte(id))
 	return fmt.Sprintf("%x", hash[:4]) // 4 bytes make 8 hexadecimal digits
@@ -504,7 +482,7 @@ func logEnd(t *transfer, bytes int64, started time.Time, err error) {
 		outcome = err.Error()
 	}
 	duration := time.Since(started).Round(time.Millisecond)
-	log.Printf("transfer end: tag=%s bytes=%d duration=%s outcome=%q", logTag(t.id), bytes, duration, outcome)
+	log.Printf("transfer: tag=%s bytes=%d duration=%s outcome=%q", logTag(t.id), bytes, duration, outcome)
 }
 
 // reservedName matches names that Windows keeps for devices, such as NUL or

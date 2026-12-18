@@ -1,0 +1,35 @@
+{
+	# Transfer IDs are secrets in request URLs, even on proxy errors.
+	log {
+		exclude http.log.access http.log.error http.handlers.reverse_proxy
+	}
+
+	servers {
+		protocols h1 h2
+		# Let HTTP/1 uploaders read early replies while their body is open.
+		enable_full_duplex
+		timeouts {
+			read_header 10s
+			idle 1m
+		}
+	}
+}
+
+hopper.example.com {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		# Leave request buffering off so Caddy can stream the upload upstream.
+		flush_interval -1
+		transport http {
+			dial_timeout 5s
+			# Longer than Hopper's 10-minute receiver wait. The upload and
+			# download bodies have no total time limit in Caddy.
+			response_header_timeout 15m
+		}
+	}
+}
