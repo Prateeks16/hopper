@@ -21,13 +21,14 @@ func main() {
 	// Wi-Fi could reach the server, and Windows may show a firewall prompt.
 	addr := flag.String("addr", "localhost:8080", "address to listen on")
 	idle := flag.Duration("idle", defaultIdle, "maximum wait for progress during a file copy")
-	maxTransfers := flag.Int("max-transfers", defaultMaxTransfers, "maximum number of waiting and running transfers")
-	maxTransfersPerIP := flag.Int("max-transfers-per-ip", defaultMaxTransfersPerIP, "maximum number of waiting and running transfers per client IP")
+	resumeWait := flag.Duration("resume-wait", defaultResumeWait, "maximum wait for a paused transfer to resume")
+	maxTransfers := flag.Int("max-transfers", defaultMaxTransfers, "maximum number of waiting, running and paused transfers")
+	maxTransfersPerIP := flag.Int("max-transfers-per-ip", defaultMaxTransfersPerIP, "maximum number of waiting, running and paused transfers per client IP")
 	maxFileSize := flag.Int64("max-file-size", 0, "maximum file size in bytes (0 means no limit)")
 	trustProxy := flag.Bool("trust-proxy", false, "use the client IP supplied by a reverse proxy on loopback")
 	flag.Parse()
-	if *idle <= 0 || *maxTransfers <= 0 || *maxTransfersPerIP <= 0 || *maxFileSize < 0 {
-		log.Fatal("-idle, -max-transfers, and -max-transfers-per-ip must be positive; -max-file-size must be nonnegative")
+	if *idle <= 0 || *resumeWait <= 0 || *maxTransfers <= 0 || *maxTransfersPerIP <= 0 || *maxFileSize < 0 {
+		log.Fatal("-idle, -resume-wait, -max-transfers, and -max-transfers-per-ip must be positive; -max-file-size must be nonnegative")
 	}
 
 	// Ctrl+C sends an interrupt. systemd sends SIGTERM. Either one cancels
@@ -37,6 +38,7 @@ func main() {
 
 	rl := newRelay(ctx.Done())
 	rl.idle = *idle
+	rl.resumeWait = *resumeWait
 	rl.maxTransfers = *maxTransfers
 	rl.maxTransfersPerIP = *maxTransfersPerIP
 	rl.maxFileSize = *maxFileSize

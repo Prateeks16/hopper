@@ -672,11 +672,11 @@ func TestOldRecordsAreForgotten(t *testing.T) {
 
 	for i := range 100 {
 		id := fmt.Sprintf("old%d", i)
-		rl.add(&transfer{id: id, claimed: make(chan struct{})})
-		rl.take(id)
-		rl.finish(id, nil)
+		rl.add(&transfer{id: id, claimed: make(chan struct{})}, 0)
+		rl.take(id, nil, nil, false)
+		rl.finishAttempt(id, nil)
 	}
-	rl.add(&transfer{id: "running", claimed: make(chan struct{})})
+	rl.add(&transfer{id: "running", claimed: make(chan struct{})}, 0)
 
 	recordCount := func() int {
 		rl.mu.Lock()

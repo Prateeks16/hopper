@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"mime"
 	"net/http"
@@ -47,6 +46,9 @@ var (
 	errReceiverIdle = errors.New("download stalled")
 	errFileTooLarge = errors.New("file exceeds server size limit")
 	errNoReceiver   = errors.New("no receiver arrived in time")
+	errWaitReceiver = errors.New("waiting for the receiver to reconnect")
+	errResumeWait   = errors.New("resume wait expired")
+	errPauseLimit   = errors.New("transfer paused too many times")
 	errStopping     = errors.New("server is shutting down")
 )
 
@@ -61,12 +63,11 @@ const (
 	tooManyTransfers = "too many transfers from this IP"
 )
 
-// The states of a transfer. It only ever moves forward: from waiting to sending
-// to one of the final states, or from waiting straight to a final state.
-// GET /status/{id} reports these words, and send.js knows them too.
+// GET /status/{id} reports these states. See resume.go for the transitions.
 const (
 	stateWaiting = "waiting" // no receiver yet
 	stateSending = "sending" // a receiver has claimed it, and bytes are moving
+	statePaused  = "paused"  // a connection dropped and can still be replaced
 
 	// The final states.
 	stateDelivered = "delivered" // every byte was passed on
@@ -81,7 +82,7 @@ func finalState(err error) string {
 	switch err {
 	case nil:
 		return stateDelivered
-	case errReceiverLeft, errSenderIdle, errReceiverIdle, errFileTooLarge:
+	case errReceiverLeft, errSenderIdle, errReceiverIdle, errFileTooLarge, errResumeWait, errPauseLimit:
 		return stateFailed
 	case errNoReceiver:
 		return stateExpired
@@ -99,23 +100,15 @@ type transfer struct {
 	size   int64      // in bytes, or -1 if the sender did not say
 	client netip.Addr // sender's IPv4 address or IPv6 /64, used to return the slot
 
-	// The two ends of one pipe. Bytes written to writer come out of reader.
-	// A pipe stores nothing: each Write waits until a Read has taken the
-	// bytes. So a slow receiver slows the sender down, and memory use stays
-	// small however big the file is. Both ends are safe to use from different
-	// goroutines.
-	writer *io.PipeWriter
-	reader *io.PipeReader
+	started   time.Time
+	first     *uploadAttempt // read and cleared under the relay lock
+	resumable bool
+	keyHash   [sha256.Size]byte
+	etag      string
 
 	// claimed is closed when a receiver takes this transfer. A channel that
 	// only gets closed, never sent to, is Go's usual "it happened" signal.
 	claimed chan struct{}
-
-	// received carries the final result from the receiver's handler to the
-	// sender's: nil if every byte was passed on. It has room for one value, so
-	// the receiver's handler can leave its result and go, without waiting for
-	// the sender's handler to pick it up.
-	received chan error
 }
 
 // record is what the relay knows about one ID.
@@ -128,6 +121,13 @@ type transfer struct {
 type record struct {
 	state    string
 	transfer *transfer // nil once the transfer has ended, to free its memory
+	bytes    int64     // position in the current download
+	furthest int64     // highest position any download response accepted
+	pauses   int
+	pause    *transferPause
+	upload   *uploadAttempt
+	download *downloadWriter
+	attempt  int64 // highest upload attempt number accepted from the sender
 }
 
 // relay introduces senders to receivers.
@@ -142,7 +142,7 @@ type relay struct {
 	// The habit is to put the mutex directly above what it protects.
 	mu             sync.Mutex
 	records        map[string]*record // by ID
-	active         int                // senders waiting or in the middle of a copy
+	active         int                // transfers waiting, sending, or paused
 	activeByClient map[netip.Addr]int
 
 	stopping <-chan struct{} // closed when the server begins to shut down
@@ -161,6 +161,8 @@ type relay struct {
 	maxWait        time.Duration
 	heartbeatEvery time.Duration
 	keepOutcome    time.Duration
+	resumeWait     time.Duration
+	maxPauses      int
 }
 
 func newRelay(stopping <-chan struct{}) *relay {
@@ -177,20 +179,22 @@ func newRelay(stopping <-chan struct{}) *relay {
 		maxWait:           maxWait,
 		heartbeatEvery:    heartbeatEvery,
 		keepOutcome:       keepOutcome,
+		resumeWait:        defaultResumeWait,
+		maxPauses:         maxResumePauses,
 	}
 }
 
-// The next six methods are the only code that touches these maps. Each holds the
-// lock for a moment, never while waiting for the network.
-
 // add checks the ID and both slot limits under the same lock. Requests
 // arriving together cannot claim more slots than either limit allows.
-func (rl *relay) add(t *transfer) int {
+func (rl *relay) add(t *transfer, attempt int64) int {
 	rl.mu.Lock()
 	defer rl.mu.Unlock() // defer runs this when the function returns, on any path
 
 	if _, exists := rl.records[t.id]; exists {
 		return http.StatusConflict
+	}
+	if rl.maxFileSize > 0 && t.size > rl.maxFileSize {
+		return http.StatusRequestEntityTooLarge
 	}
 	if rl.activeByClient[t.client] >= rl.maxTransfersPerIP {
 		return http.StatusTooManyRequests
@@ -198,26 +202,10 @@ func (rl *relay) add(t *transfer) int {
 	if rl.active >= rl.maxTransfers {
 		return http.StatusServiceUnavailable
 	}
-	rl.records[t.id] = &record{state: stateWaiting, transfer: t}
+	rl.records[t.id] = &record{state: stateWaiting, transfer: t, attempt: attempt}
 	rl.active++
 	rl.activeByClient[t.client]++
 	return http.StatusOK
-}
-
-// take finds a waiting transfer and marks it as sending in one locked step. If
-// two receivers ask for the same ID at once, only one can get it. The other gets
-// nil.
-func (rl *relay) take(id string) *transfer {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	rec := rl.records[id] // nil if the ID is not in the map
-	if rec == nil || rec.state != stateWaiting {
-		return nil
-	}
-	rec.state = stateSending
-	close(rec.transfer.claimed)
-	return rec.transfer
 }
 
 // giveUp ends a transfer that is still waiting. It reports false, and changes
@@ -233,22 +221,21 @@ func (rl *relay) giveUp(id string, reason error) bool {
 	return true
 }
 
-// finish ends a transfer that a receiver took. err is nil if all went well.
-func (rl *relay) finish(id string, err error) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	rl.end(id, err)
-}
-
 // end writes down how a transfer ended, and keeps that note for a while. The
 // caller must hold the lock.
 func (rl *relay) end(id string, err error) {
-	client := rl.records[id].transfer.client
+	rec := rl.records[id]
+	t := rec.transfer
+	rec.releasePause(err)
+	client := t.client
 	rl.records[id] = &record{state: finalState(err)}
 	rl.active--
 	rl.activeByClient[client]--
 	if rl.activeByClient[client] == 0 {
 		delete(rl.activeByClient, client)
+	}
+	if !t.started.IsZero() {
+		logEnd(t, rec.bytes, t.started, err)
 	}
 
 	// AfterFunc is like setting an alarm: it runs our function later, in its own
@@ -289,25 +276,56 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if rl.maxFileSize > 0 && r.ContentLength > rl.maxFileSize {
-		refuseUpload(w, errFileTooLarge.Error(), http.StatusRequestEntityTooLarge)
+	query := r.URL.Query()
+	key := r.Header.Get(resumeKeyHeader)
+	keyHash, validKey := hashResumeKey(key)
+	number, validNumber := uploadNumber(r.Header.Values(uploadAttemptHeader))
+	if query.Has("offset") {
+		offset, validOffset := byteOffset(query.Get("offset"))
+		if validKey && validNumber && validOffset && len(query["offset"]) == 1 {
+			if attempt := rl.resumeUpload(r.Context(), id, keyHash, offset, r.ContentLength, number); attempt != nil {
+				sent, err := rl.sendBody(w, r, attempt)
+				replyToSender(w, sent, err)
+				return
+			}
+		}
+		refuseUpload(w, "this upload cannot resume at the requested offset", http.StatusConflict)
+		return
+	}
+	if !validNumber {
+		refuseUpload(w, "invalid upload attempt number", http.StatusBadRequest)
+		return
+	}
+	if key != "" && !validKey {
+		if _, state := rl.peek(id); state != "" {
+			refuseUpload(w, "this ID is in use or was used before, choose a new one", http.StatusConflict)
+		} else {
+			refuseUpload(w, "invalid resume key", http.StatusBadRequest)
+		}
 		return
 	}
 
-	reader, writer := io.Pipe()
+	attempt := newUploadAttempt()
 	t := &transfer{
-		id:       id,
-		name:     safeFileName(r.URL.Query().Get("name")),
-		size:     r.ContentLength,
-		client:   clientKey(clientIP(r, rl.trustProxy)),
-		writer:   writer,
-		reader:   reader,
-		claimed:  make(chan struct{}),
-		received: make(chan error, 1),
+		id:        id,
+		name:      safeFileName(query.Get("name")),
+		size:      r.ContentLength,
+		client:    clientKey(clientIP(r, rl.trustProxy)),
+		started:   time.Now(),
+		first:     attempt,
+		resumable: validKey && r.ContentLength > 0,
+		keyHash:   keyHash,
+		claimed:   make(chan struct{}),
 	}
-	switch rl.add(t) {
+	if t.resumable {
+		t.etag = newETag()
+	}
+	switch rl.add(t, number) {
 	case http.StatusConflict:
 		refuseUpload(w, "this ID is in use or was used before, choose a new one", http.StatusConflict)
+		return
+	case http.StatusRequestEntityTooLarge:
+		refuseUpload(w, errFileTooLarge.Error(), http.StatusRequestEntityTooLarge)
 		return
 	case http.StatusTooManyRequests:
 		w.Header().Set("Cache-Control", "no-store")
@@ -318,20 +336,15 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	started := time.Now()
-
 	// If waiting failed, end the transfer and tell the sender why. But a receiver
 	// may have claimed it at that very moment. Then giveUp reports false, and we
 	// carry on, because the receiver is counting on us.
 	if err := rl.waitForReceiver(w, r, t); err != nil && rl.giveUp(id, err) {
-		logEnd(t, 0, started, err)
 		replyToSender(w, 0, err)
 		return
 	}
 
-	sent, err := rl.sendBody(w, r, t)
-	rl.finish(id, err)
-	logEnd(t, sent, started, err)
+	sent, err := rl.sendBody(w, r, attempt)
 	replyToSender(w, sent, err)
 }
 
@@ -386,8 +399,10 @@ func replyToSender(w http.ResponseWriter, sent int64, err error) {
 		refuseUpload(w, err.Error(), http.StatusRequestEntityTooLarge)
 	case errStopping:
 		refuseUpload(w, err.Error(), http.StatusServiceUnavailable)
-	case errReceiverLeft, errReceiverIdle:
+	case errReceiverLeft, errReceiverIdle, errPauseLimit:
 		refuseUpload(w, err.Error(), http.StatusBadGateway)
+	case errWaitReceiver:
+		refuseUpload(w, err.Error(), http.StatusFailedDependency)
 	default:
 		// The upload broke off, so most likely nobody is there to read this.
 		refuseUpload(w, "upload was cut short", http.StatusBadRequest)
@@ -439,12 +454,38 @@ func (rl *relay) handleReceive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, badID, http.StatusBadRequest)
 		return
 	}
-	t := rl.take(id)
-	if t == nil {
+	download := &downloadWriter{
+		response:    w,
+		control:     http.NewResponseController(w),
+		idle:        rl.idle,
+		advance:     func(n int64) { rl.advance(id, n) },
+		interrupted: make(chan struct{}),
+		done:        make(chan struct{}),
+	}
+	defer close(download.done)
+	d, code := rl.claimDownload(r, id, download)
+	if code == http.StatusRequestedRangeNotSatisfiable {
+		if d.file.size >= 0 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", d.file.size))
+		}
+		http.Error(w, "this byte range is unavailable", code)
+		return
+	}
+	if code == http.StatusNotFound {
 		http.Error(w, "no sender is waiting with this ID", http.StatusNotFound)
 		return
 	}
+	attempt := d.first
+	if d.pause != nil {
+		var err error
+		attempt, err = rl.waitForUpload(r, d.file, d.pause, download)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusRequestTimeout)
+			return
+		}
+	}
 
+	t := d.file
 	header := w.Header()
 	header.Set("Content-Type", "application/octet-stream") // plain bytes: save, do not display
 	header.Set("X-Content-Type-Options", "nosniff")        // and do not guess a type either
@@ -452,12 +493,19 @@ func (rl *relay) handleReceive(w http.ResponseWriter, r *http.Request) {
 	if t.size >= 0 {
 		// Knowing the size, the receiver's client can show progress, and can
 		// tell when a download ended too early.
-		header.Set("Content-Length", strconv.FormatInt(t.size, 10))
+		header.Set("Content-Length", strconv.FormatInt(t.size-d.offset, 10))
+	}
+	if t.resumable {
+		header.Set("Accept-Ranges", "bytes")
+		header.Set("ETag", t.etag)
+	}
+	if d.partial {
+		// 206 tells the browser to append this part to the bytes it kept.
+		header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", d.offset, t.size-1, t.size))
+		w.WriteHeader(http.StatusPartialContent)
 	}
 
-	err := rl.receiveBody(w, r, t)
-	t.received <- err
-	if err != nil {
+	if err := rl.receiveBody(r, t, download, attempt, d.offset); err != nil {
 		// A normal return would tell net/http that the response is complete.
 		// Panicking with this special value is the documented way to make it
 		// drop the connection instead, so the client reports a failed download.

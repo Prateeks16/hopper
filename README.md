@@ -2,7 +2,7 @@
 
 Send a large file to someone with a link. The file streams live from the sender, through a small Go server, to the receiver. The server never stores it.
 
-> **Status:** The live relay, web pages, and server limits are ready for a small public pilot. See the [deployment guide](deploy/DEPLOY.md) for the HTTPS setup and checks to run on the VM.
+> **Status:** Hopper supports live transfers with resume. See the [deployment guide](deploy/DEPLOY.md) for the HTTPS setup and checks to run on the VM.
 
 ## How it works
 
@@ -12,9 +12,9 @@ sender  --PUT /send/{id}-->  server (io.Pipe, nothing stored)  --GET /d/{id}--> 
 
 1. The send page makes a random ID and starts uploading the file under it. The upload waits until someone asks for that ID.
 2. The receiver opens the link, `/r/{id}`, and presses Download. The bytes go straight from the sender's upload into the receiver's download.
-3. Memory use stays flat whatever the file size: a 3 GB transfer used about 12 MB.
+3. The pipe passes one piece at a time. In a local 1 GiB resume check, Hopper peaked at about 53 MiB of working set.
 
-If either side drops out or stalls during the copy, the other gets an error. A broken download reports an error to the client.
+If the sender's connection drops during the copy, the download waits while the send tab reconnects and continues from the last byte Hopper sent. If the download fails, open the browser's downloads list and press **Resume** while the send tab is still open. The browser can keep fewer bytes than Hopper sent, so Hopper asks the sender to resend from where the browser stopped. A reconnect with the right credentials can replace an old connection that still looks open to Hopper.
 
 ## Try it
 
@@ -30,7 +30,9 @@ Open <http://localhost:8080> in a browser:
 2. Copy the link and give it to the other person. On this computer, open it in a second window.
 3. Keep the page open. The file starts moving when the other person presses Download.
 
-Each link works once. Opening the link page leaves the file available, including when a chat app opens the page to make a preview.
+Each link is for one transfer. Opening the link page leaves the file available, including when a chat app opens the page to make a preview. If a download is interrupted and the browser has no Resume button, reopen the link and press **Download** to start that download from byte zero.
+
+By default, a paused transfer has 10 minutes to resume. The send tab must stay open with access to the same file. A server restart, 20 pauses followed by another interruption, or an expired pause ends the transfer.
 
 The server listens on `localhost:8080`, so only your own computer can reach it. Use `-addr` to change that: `go run . -addr :8080` also lets in other devices on your network, such as your phone. Open the page at your computer's network address then, because the link is made from the address you opened.
 
@@ -42,8 +44,9 @@ The server listens on `localhost:8080`, so only your own computer can reach it. 
 |---|---|---|
 | `-addr` | `localhost:8080` | Address to listen on. |
 | `-idle` | `2m` | How long the file copy waits for a read or write to make progress. The sender can still wait up to 10 minutes for a receiver to arrive. |
-| `-max-transfers` | `20` | Total slots for waiting and running transfers. |
-| `-max-transfers-per-ip` | `5` | Waiting and running transfer slots per public IPv4 address or IPv6 /64. |
+| `-resume-wait` | `10m` | How long a paused transfer can wait to resume. |
+| `-max-transfers` | `20` | Total slots for waiting, running, and paused transfers. |
+| `-max-transfers-per-ip` | `5` | Waiting, running, and paused transfer slots per public IPv4 address or IPv6 /64. |
 | `-max-file-size` | `0` | Maximum file size in bytes. Zero allows files of any size. |
 | `-trust-proxy` | `false` | Use the last `X-Forwarded-For` address from a loopback peer. Enable it with Caddy on the same machine and bind Hopper to `127.0.0.1`. |
 
@@ -67,41 +70,62 @@ curl -o received.mp4 http://localhost:8080/d/test1
 
 On Windows PowerShell, type `curl.exe` instead of `curl`.
 
+A command-line sender can opt in to resume by including `Hopper-Resume-Key` and a known length on the first upload. On a reconnect, send the same key and use `offset` from the status to upload just the rest of the original file. To replace an upload that still looks active, send a higher `Hopper-Upload-Attempt` number as described below. A command-line receiver that kept a partial file can use `curl -C - -o received.mp4 ...` to request the remaining bytes after the old download ends.
+
 ## API
 
 | Request | What it does |
 |---|---|
 | `GET /` | The page for sending a file. |
-| `GET /r/{id}` | The page for receiving it: file name, size and a Download button. It does not use up the transfer. 404 if no sender is waiting with this ID. |
-| `GET /status/{id}` | How the transfer is doing, for example `{"state":"waiting"}`. See the list of states below. 404 with `{"state":"unknown"}` if the ID is not known. |
+| `GET /r/{id}` | File name, size, and a Download button. Available while the transfer waits for its receiver. Opening the page leaves the download available. |
+| `GET /status/{id}` | How the transfer is doing, for example `{"state":"sending","bytes":524288}`. 404 with `{"state":"unknown"}` for an unknown ID. |
 | `GET /static/{file}` | Styles, scripts and the icon. |
 | `GET /healthz` | Returns `200` and `ok` without using a rate-limit allowance. |
-| `PUT /send/{id}?name=<file name>` | Upload a file. `id` is 1 to 64 letters, digits, `-` or `_`. `name` is optional and is made safe before use. Waits up to 10 minutes for a receiver. Each ID works for one upload only. |
-| `GET /d/{id}` | Download the file. Each upload can be downloaded once. |
+| `PUT /send/{id}?name=<file name>` | Start a transfer and wait up to 10 minutes for a receiver. `id` is 1 to 64 letters, digits, `-` or `_`. The server makes the optional `name` safe for the receiver. |
+| `PUT /send/{id}?offset=N` | Resume a paused upload or replace one whose connection still appears active. Supply the original resume key and exactly `size - N` bytes in `Content-Length`, starting at byte `N` of the original file. The original name still applies. |
+| `GET /d/{id}` | The first accepted GET sends the whole file with `200`, even with a `Range` header. A returning receiver can send `Range: bytes=M-` for the remainder. A plain GET while waiting for the receiver starts from byte zero. |
+
+To enable resume, the initial PUT supplies a positive `Content-Length` and a `Hopper-Resume-Key` header containing 16 random bytes encoded as unpadded base64url. Keep the key private and reuse it for every resumed PUT. Hopper keeps a hash of the key. Keyless and chunked uploads use the live relay with final errors on interruption.
+
+Numbered senders start with `Hopper-Upload-Attempt: 1` and increase it on each new PUT. A higher number lets an authenticated sender stop an active upload and try to continue from the byte position in `status.bytes`. If additional bytes went through, the PUT gets `409`. Read the paused status for the exact `offset` and retry. An unnumbered PUT can resume when Hopper is already waiting for the sender.
+
+For a resumable transfer, the download sends `Accept-Ranges: bytes` and a strong `ETag` that stays the same across attempts. A returning receiver may request one open-ended range with a start byte within the file and no farther than Hopper has sent. Include the matching ETag in `If-Range` to replace a download connection that still appears active. If the validator differs, Hopper treats the request as a plain GET. On a valid range, Hopper waits for the sender to resume and replies with `206`, `Content-Range: bytes M-(size-1)/size`, and `Content-Length: size - M`.
 
 Status codes for uploads, downloads, and pages:
 
 | Status | Meaning |
 |---|---|
 | 200 | Done |
-| 400 | Bad ID, or the upload broke off |
-| 404 | No sender is waiting with this ID |
-| 408 | No receiver came within 10 minutes, or the upload stalled during the copy |
-| 409 | This ID is in use, or was used in the last hour. Choose a new one. |
+| 206 | Resumed download with the requested part of the file |
+| 400 | Bad ID, malformed initial resume key or attempt number, or the upload broke off |
+| 404 | No download is available with this ID |
+| 408 | The initial receiver wait ended, the upload stalled, or a returning receiver ran out of time waiting for a new PUT |
+| 409 | ID already in use or used in the last hour, or resume rejected because of the key, offset, length, attempt number, or transfer state |
 | 413 | The upload exceeds the configured file size limit |
+| 416 | Unavailable or malformed range, including an active download with no `If-Range` validator |
+| 424 | The receiver disconnected or stalled. The transfer is paused and the sender should check status. |
 | 429 | This client has used its request allowance or filled its transfer slots. Quota responses include `Retry-After` in seconds. For slots, wait for a transfer from the same IP or prefix to finish. |
-| 502 | The receiver left or the download stalled |
+| 502 | The receiver left or stalled on an upload without resume, or the transfer reached the pause limit |
 | 503 | The server is shutting down or all transfer slots are busy |
 | 505 | HTTP/1.1 or newer is required |
 
-States in `GET /status/{id}`. The final states can be read for one hour after the end, unless the server restarts:
+Active status includes `bytes`, Hopper's position in the current download response. It can move backwards when the receiver comes back with an earlier offset. For a numbered sender, `attempt` is the highest upload attempt number Hopper accepted. A pause includes which side Hopper is waiting for, the current offset, and the pause number, for example:
+
+```json
+{"state":"paused","bytes":524288,"waitingFor":"sender","offset":524288,"pause":1,"attempt":1}
+```
+
+While `waitingFor` is `receiver`, the offset is informational. The returning receiver chooses the resume point and the status changes to `waitingFor: "sender"`. This uses the time remaining in the receiver's pause.
+
+The final states can be read for one hour after the end, unless the server restarts:
 
 | State | Meaning |
 |---|---|
 | `waiting` | No receiver yet |
 | `sending` | A receiver is downloading |
+| `paused` | A sender or receiver is restarting their connection |
 | `delivered` | Final: every byte was passed on |
-| `failed` | Final: the receiver left, the copy stalled, or a streaming upload exceeded the size limit |
+| `failed` | Final: the copy failed, the size limit was exceeded, or the resume wait or pause limit ran out |
 | `cancelled` | Final: the sender left before the end |
 | `expired` | Final: no receiver came within 10 minutes |
 | `stopped` | Final: the server was shutting down |
@@ -113,7 +137,7 @@ go vet ./...
 go test ./...
 ```
 
-The tests cover transfers, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available.
+The tests cover resume in both directions, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available.
 
 ## Learning from the code
 
@@ -124,7 +148,7 @@ Hopper is also a project for learning Go. [LEARNING.md](LEARNING.md) explains wh
 - [x] **Step 1:** live transfer through the server, on one computer
 - [x] **Step 2:** a web page to send and receive, with no install
 - [x] **Step 4:** public server limits and an HTTPS deployment guide
-- [ ] **Next (step 3):** resume after a dropped connection
+- [x] **Step 3:** resume after a dropped connection
 
 Later: direct device-to-device transfers, and links that still work when the sender is offline.
 

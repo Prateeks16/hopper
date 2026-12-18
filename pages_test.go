@@ -168,7 +168,7 @@ func TestReceivePageEscapesFileName(t *testing.T) {
 	// the name into the transfer directly, to prove that the page is safe even
 	// without that.
 	rl := newRelay(nil)
-	rl.add(&transfer{id: "evil", name: "<script>x</script>.mp4"})
+	rl.add(&transfer{id: "evil", name: "<script>x</script>.mp4"}, 0)
 
 	_, body := readPage(t, startServer(t, rl)+"/r/evil")
 	if strings.Contains(body, "<script>x") {

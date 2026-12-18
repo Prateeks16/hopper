@@ -161,7 +161,7 @@ func TestSharedIPPolling(t *testing.T) {
 	handler := routes(rl)
 	for tab := range 3 {
 		id := fmt.Sprintf("tab%d", tab)
-		if code := rl.add(&transfer{id: id, name: "clip.mp4"}); code != http.StatusOK {
+		if code := rl.add(&transfer{id: id, name: "clip.mp4"}, 0); code != http.StatusOK {
 			t.Fatalf("add %s: status = %d, want 200", id, code)
 		}
 	}

@@ -1,10 +1,10 @@
 # Hopper, step 1: a live transfer
 
-Step 1 is the engine that moves the file. [Step 2](#step-2-the-web-page) is the web page on top of it. [Step 4](#step-4-getting-ready-for-the-internet) adds limits and a way to deploy it.
+Step 1 is the engine that moves the file. [Step 2](#step-2-the-web-page) is the web page on top of it. [Resume](#step-3-resume) adds a way to reconnect, and [Step 4](#step-4-getting-ready-for-the-internet) adds server limits and a way to deploy it.
 
 One person uploads a file to the server under an ID, and another person downloads it with the same ID. Both are online at the same time, and the server passes the bytes straight from one to the other. It never writes the file to disk and never holds the whole file in memory, so a 10 GB file costs no more memory than a 10 KB one.
 
-What it promises: if the sender's connection breaks, the receiver's download fails, and does not look like a complete file. If the receiver disconnects, the sender's upload is stopped with an error, even if the sender had paused. To keep the first promise, the server refuses HTTP/1.0, where a client cannot always tell a broken download from a finished one.
+A broken download must show up as incomplete. If the receiver disconnects, the sender's upload is stopped, even when its connection has gone quiet. Hopper refuses HTTP/1.0 because that version can make a broken download of unknown size look complete.
 
 ```
  sender                          server                          receiver
@@ -26,7 +26,7 @@ The map is only for finding each other. The bytes go through the pipe.
 ## What to read, in this order
 
 1. **`main.go`**: how the server starts, which URL goes to which function, and how it stops.
-2. **`relay.go`**, from top to bottom: first the two types (`transfer` and `relay`), then `add`, `take`, `giveUp` and `finish`, which use the map. (`record` and `peek` belong to step 2.)
+2. **`relay.go`**, from top to bottom: first the types (`transfer`, `record`, and `relay`), then `add`, `giveUp`, and `end`, which use the map. The matching `take` function is in **`resume.go`**.
 3. **`handleSend`** and `waitForReceiver` in **`relay.go`**, then `sendBody` in **`stream.go`**.
 4. **`handleReceive`** in **`relay.go`**, then `receiveBody` in **`stream.go`**. Read both copy functions together. They run at the same time. The bytes go through the pipe, and the result comes back through the `received` channel.
 5. **`refuseUpload`**: why saying "no" to an upload takes more than one line.
@@ -41,15 +41,15 @@ Everything is in one package (`main`), because the program is small and this way
 | Handler and route | A function that answers one kind of request | `routes` in `main.go` |
 | Path value | The `{id}` part of the URL | `handleSend`, `handleReceive` |
 | Goroutine | A function running at the same time as others | `main.go` and `sendBody` in `stream.go` |
-| Channel | A way for goroutines to send values or signals | `claimed` and `received` in `transfer` |
+| Channel | A way for goroutines to send values or signals | `transfer.claimed` and `uploadAttempt.received` |
 | `select` | Wait until one of several channels is ready; if several are, Go picks one at random | `waitForReceiver`, `main` |
-| Mutex | A lock, so only one goroutine uses the map at a time | `relay`, `add`, `take`, `finish` |
-| `defer` | Run this when the function returns | `add`, `take`, `finish`, `main` |
-| Pipe | Connects a writer to a reader and stores nothing | created in `handleSend` |
+| Mutex | A lock, so only one goroutine uses the map at a time | `relay`, `add`, `take`, `finishAttempt` |
+| `defer` | Run this when the function returns | `add`, `take`, `finishAttempt`, `main` |
+| Pipe | Connects a writer to a reader and stores nothing | created in `newUploadAttempt` |
 | `io.Copy` | Streams from a reader to a writer (see below) | `sendBody`, `receiveBody` in `stream.go` |
 | Interface | Any type with the right methods fits, such as `io.Reader` | `uploadReader` in `stream.go`; `endless` in the tests |
 | Context | Tells running code that it is time to give up | `r.Context()` in `waitForReceiver`; `main` |
-| `context.AfterFunc` | Call a function when a context is cancelled | `receiveBody` in `stream.go` |
+| `context.AfterFunc` | Call a function when a context is cancelled | `copyDownload` in `stream.go` |
 | Deadline | Makes a read or write fail after a set time, so it cannot wait forever | `stream.go` and `refuseUpload` |
 | Ticker and timeout | A signal every few seconds, or once after a while | `waitForReceiver` |
 | Named errors | Give different failures names the code can check | top of `relay.go`, `replyToSender` |
@@ -115,7 +115,7 @@ Things to try:
 
 ## What breaks, and what later steps fix
 
-- **No resume.** If the connection drops, both people start again from zero.
+- **Uploads without a resume key or length.** If the connection drops, both people start again from zero. The web flow supplies both for ordinary files.
 - **Both must be online.** Nothing is stored, and a sender waits 10 minutes at most.
 - **The first visit to `/d/{id}` uses it up.** Chat apps often open a link to make a preview, and that would take the file. Step 2 solves this: people share the `/r/{id}` page, which has a download button.
 - **IDs can be guessed if you choose them yourself.** Whoever asks for `test1` first gets the file. The web page from step 2 makes a long random ID for each transfer, which nobody can guess. But the server still accepts a weak ID from curl, so use a random one there too once it is online.
@@ -154,7 +154,7 @@ Now people can use Hopper from a browser, on a laptop or a phone, without curl. 
 1. **`routes` in `main.go`**: four new lines, one for each new address.
 2. **`pages.go`**, from top to bottom. It is short, and each function answers one kind of request.
 3. **`web/receive.html`** next to `handleReceivePage`: see how `{{.Name}}` in the page gets its value from the Go code.
-4. **`record`, `add`, `take`, `end` and `peek` in `relay.go`**. Think of cloakroom tickets. `add` writes a new ticket that says "waiting". `take` changes it to "sending". `end` writes down how it went, such as "delivered" or "failed". `peek` only reads the ticket.
+4. **`record`, `add`, and `end` in `relay.go`**, then `take` in `resume.go` and `status` in `pages.go`. Think of cloakroom tickets. `add` writes a new ticket that says "waiting". `take` changes it to "sending". `end` writes down how it went, such as "delivered" or "failed". `status` reads the ticket.
 5. **`pages_test.go`**: start with `TestReceivePageDoesNotClaim`. It opens the link three times, like a chat app would, and then checks that the file is still there.
 6. **`web/static/send.js`**, if you are curious. This is JavaScript and not Go: it picks the file, starts the upload and moves the progress bar.
 
@@ -474,3 +474,147 @@ time to shut down
 ```
 
 **In Hopper:** `main` listens for Ctrl+C and for SIGTERM from systemd. It tells still-waiting senders that the server is stopping, closes the listener, and gives running transfers up to 10 seconds to finish.
+
+# Step 3: Resume
+
+The server gives each upload attempt its own pipe and keeps track of how far the download got. If the sender drops, the open download waits for another upload starting at the next byte. If the receiver drops, the browser can ask for the bytes missing from its partial file, and the sender starts there. Hopper keeps the offsets, the secret key's hash, and a time limit in memory while paused.
+
+```text
+waiting for first download -> sending -> delivered
+                                 |
+        sender drops or          |              receiver drops or
+        a newer PUT arrives      |              matching If-Range arrives
+        +------------------------+----------------------------+
+        v                                                     v
+paused for sender                                    paused for receiver
+same download stays open                             old PUT ends (424)
+        |                                                     |
+        |                                            GET Range: bytes=M-
+        |                                                     v
+        |                                            paused for sender at M
+        |                                                     |
+        +--- matching PUT from next byte     PUT from M ------+
+                              |                  |
+                              v                  v
+                   sending on same download   sending on new 206
+
+Too many drops or too long paused -> failed
+```
+
+Read `finishAttempt` and `take` in **`resume.go`**, then follow the pipe changes in `receiveBody` in **`stream.go`**. Think of a book that is being read aloud. If the reader's call drops, the listener stays on the line and the reader starts with the next word. If the listener's call drops, they call back and say which word they need to hear next.
+
+Sometimes the other end still hears silence on the old call and has no way to tell that it dropped. The send tab numbers its PUTs, so Hopper can close an earlier pipe when it sees a higher number with the right key. It waits for the open download to account for the last bytes before it checks the new offset. On the receiver side, a matching `If-Range` tells Hopper that the requester has the current file's download headers and can replace the old connection.
+
+Some browsers ask for a byte range on the first download. Hopper sends the whole file with `200`. If a later `If-Range` names a different file, Hopper also treats it as a request for the whole file. That request can restart the download while the transfer is waiting for a receiver.
+
+## New Go ideas
+
+Save each example as its own `main.go` and run `go run main.go`.
+
+### 1. Send the rest of a file with Range and 206
+
+Here the browser has the first two bytes of `hello`. It asks for everything from byte two onward, so the answer contains `llo`. The ETag labels the file version so the browser can check that the answer belongs with the bytes it already has.
+
+```go
+package main
+
+import "net/http/httptest"
+
+func main() {
+	r := httptest.NewRequest("GET", "/file", nil)
+	r.Header.Set("Range", "bytes=2-")
+	r.Header.Set("If-Range", `"book"`)
+	w := httptest.NewRecorder()
+	w.Header().Set("ETag", `"book"`)
+	w.Header().Set("Content-Range", "bytes 2-4/5")
+	w.WriteHeader(206)
+	w.Write([]byte("llo"))
+	println(r.Header.Get("Range"), r.Header.Get("If-Range"), w.Code, w.Header().Get("Content-Range"), w.Body.String())
+}
+```
+
+```text
+bytes=2- "book" 206 bytes 2-4/5 llo
+```
+
+**In Hopper:** `downloadOffset` checks the range and the ETag. `handleReceive` sets the response headers. Hopper's position can be ahead of what the browser kept, so the upload may have to repeat some bytes.
+
+### 2. Compare secret keys in constant time
+
+A normal comparison can stop at the first wrong byte. A person guessing a secret might learn from the time that takes. Here both hashes get a full comparison. The answer is one for a match and zero for a mismatch.
+
+```go
+package main
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"fmt"
+)
+
+func main() {
+	stored := sha256.Sum256([]byte("example"))
+	for _, attempt := range []string{"example", "another"} {
+		guess := sha256.Sum256([]byte(attempt))
+		fmt.Println(subtle.ConstantTimeCompare(stored[:], guess[:]))
+	}
+}
+```
+
+```text
+1
+0
+```
+
+**In Hopper:** `hashResumeKey` saves a fingerprint of the secret, and `resumeUpload` compares that fingerprint to the one from the new request. The separate ID in the link gives someone access to the download.
+
+### 3. Publish an answer by closing a channel
+
+One goroutine can write the answer and then close a channel. Another waits for the close before reading the answer. The close tells Go that the write happened first.
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	ready := make(chan struct{})
+	var next string
+	go func() {
+		next = "new pipe"
+		close(ready)
+	}()
+	<-ready
+	fmt.Println(next)
+}
+```
+
+```text
+new pipe
+```
+
+**In Hopper:** a matching PUT puts the new pipe in `transferPause.next` and closes `ready`. A timeout also closes `ready`, with an error for the download to read.
+
+### 4. Cancel an alarm when the missing side returns
+
+The pause timer is an alarm that calls a function. `Stop` returns true if it cancelled the alarm before the function started.
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	alarm := time.AfterFunc(time.Hour, func() { fmt.Println("time ran out") })
+	fmt.Println("alarm cancelled:", alarm.Stop())
+}
+```
+
+```text
+alarm cancelled: true
+```
+
+**In Hopper:** `releasePause` stops the timer when the transfer moves on. The alarm takes the map lock and checks that it still belongs to the current pause in case it started just as the new upload arrived.

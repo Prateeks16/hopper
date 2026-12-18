@@ -88,10 +88,10 @@ func handleStatic(w http.ResponseWriter, r *http.Request) {
 // give the file to the chat app. Here the file moves only when a person presses
 // the Download button, which leads to /d/{id}.
 func (rl *relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
-	// There is no separate check for badly formed IDs. No transfer can have one,
-	// so peek does not find it, and the visitor gets the same friendly page.
-	t, state := rl.peek(r.PathValue("id"))
-	if state != stateWaiting {
+	// A malformed ID cannot be in the map, so it gets the same friendly page
+	// as any other unavailable link.
+	t := rl.availableDownload(r.PathValue("id"))
+	if t == nil {
 		renderPage(w, http.StatusNotFound, "gone.html", nil)
 		return
 	}
@@ -101,7 +101,18 @@ func (rl *relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
 	// and other packages can only see capitalised names.
 	renderPage(w, http.StatusOK, "receive.html", struct {
 		ID, Name, Size string
-	}{t.id, t.name, humanSize(t.size)})
+		Resumable      bool
+	}{t.id, t.name, humanSize(t.size), t.resumable})
+}
+
+func (rl *relay) availableDownload(id string) *transfer {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rec := rl.records[id]
+	if rec != nil && (rec.state == stateWaiting || (rec.pause != nil && rec.pause.waitingFor == waitingForReceiver)) {
+		return rec.transfer
+	}
+	return nil
 }
 
 // renderPage fills in a template and sends the result.
@@ -129,18 +140,42 @@ func (rl *relay) handleStatus(w http.ResponseWriter, r *http.Request) {
 	setPageHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 
-	_, state := rl.peek(r.PathValue("id"))
-	if state == "" {
-		state = "unknown"
+	status := rl.status(r.PathValue("id"))
+	if status.State == "unknown" {
 		w.WriteHeader(http.StatusNotFound)
 	}
+	json.NewEncoder(w).Encode(status)
+}
 
-	// JSON is text that both Go and JavaScript can read. The encoder turns the
-	// struct into {"state":"waiting"}. The part in backquotes is a tag that sets
-	// the name used in the JSON, which would otherwise be "State".
-	json.NewEncoder(w).Encode(struct {
-		State string `json:"state"`
-	}{state})
+type statusInfo struct {
+	State      string `json:"state"`
+	Bytes      *int64 `json:"bytes,omitempty"`
+	WaitingFor string `json:"waitingFor,omitempty"`
+	Offset     *int64 `json:"offset,omitempty"`
+	Pause      int    `json:"pause,omitempty"`
+	Attempt    int64  `json:"attempt,omitempty"`
+}
+
+func (rl *relay) status(id string) statusInfo {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	rec := rl.records[id]
+	if rec == nil {
+		return statusInfo{State: "unknown"}
+	}
+	status := statusInfo{State: rec.state}
+	if rec.transfer != nil {
+		bytes := rec.bytes // copy the number while holding the lock
+		status.Bytes = &bytes
+		status.Attempt = rec.attempt
+		if rec.pause != nil {
+			status.WaitingFor = rec.pause.waitingFor
+			status.Offset = &bytes
+			status.Pause = rec.pauses
+		}
+	}
+	return status
 }
 
 // humanSize writes a number of bytes the way people do, such as "1.5 GB". One KB

@@ -24,7 +24,8 @@ hopper.example.com {
 
 	reverse_proxy 127.0.0.1:8080 {
 		# Leave request buffering off so Caddy can stream the upload upstream.
-		flush_interval -1
+		# Flush often and let Caddy cancel the upstream request on disconnect.
+		flush_interval 100ms
 		transport http {
 			dial_timeout 5s
 			# Longer than Hopper's 10-minute receiver wait. The upload and

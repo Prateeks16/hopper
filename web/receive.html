@@ -25,7 +25,7 @@
       <div class="buttons">
         <a id="download" class="button" href="/d/{{.ID}}" rel="nofollow">Download</a>
       </div>
-      <p id="note" class="hint" role="status">This link works once, and only while the sender keeps their page open.</p>
+      <p id="note" class="hint" role="status">{{if .Resumable}}If the download fails, press Resume in your browser's downloads while the sender's tab is open.{{else}}Keep the sender's upload running until the download finishes.{{end}}</p>
     </section>
   </main>
 </body>

@@ -7,6 +7,7 @@
 const TICK = 1000; // milliseconds
 const STATUS_TIMEOUT = 5000; // milliseconds to wait for an answer about the status
 const SPEED_SAMPLES = 6; // one per second, so the speed covers the last 5 seconds
+const MAX_RETRY_DELAY = 15000;
 
 // What to tell the sender for each way a transfer can end. The names are the
 // final states in relay.go.
@@ -41,51 +42,73 @@ let latest = null;
 function startTransfer(file) {
   const transfer = {
     id: newID(),
+    key: newID(), // private to this tab, separate from the shared link
     file,
-    state: "connecting", // after that, what the server says: "waiting", "sending"
-    loaded: 0, // bytes that have left the page
+    state: "connecting",
+    loaded: 0, // position in the download, reported by Hopper
     samples: [], // recent values of loaded, to work out the speed
     asking: false, // true while a status request is on its way
     wakeLock: null, // keeps the screen on, see keepScreenOn
-    xhr: new XMLHttpRequest(),
+    xhr: null,
+    problem: "",
+    attempt: 0, // increased for each new PUT, including retries
+    retryDelay: TICK,
+    retryAt: 0,
     timer: 0,
   };
   current = transfer;
   latest = transfer;
 
-  // Given a File, the browser reads it from disk piece by piece while it
-  // uploads. The whole file is never in memory.
-  const xhr = transfer.xhr;
-  xhr.open("PUT", `/send/${transfer.id}?${new URLSearchParams({ name: file.name })}`);
-  xhr.upload.onprogress = (event) => {
-    transfer.loaded = event.loaded;
-  };
-  xhr.onload = () => finishUpload(transfer);
-  xhr.onerror = () => explainInterruption(transfer);
-  xhr.send(file);
-
   showTransfer(transfer);
-  transfer.timer = setInterval(() => tick(transfer), TICK);
-  tick(transfer);
+  upload(transfer);
+  transfer.timer = setInterval(() => askStatus(transfer), TICK);
+  askStatus(transfer);
   keepScreenOn(transfer);
 }
 
-function finishUpload(transfer) {
-  const xhr = transfer.xhr;
-  if (xhr.status === 409) {
-    explainInterruption(transfer);
+function upload(transfer, offset) {
+  const { file } = transfer;
+  const params = new URLSearchParams({ name: file.name });
+  if (offset !== undefined) {
+    params.set("offset", offset);
+  }
+  // Given a File, the browser reads it from disk piece by piece while it
+  // uploads. slice can point it at the remaining bytes without reading
+  // the whole file into memory.
+  const xhr = new XMLHttpRequest();
+  transfer.xhr = xhr;
+  transfer.problem = "";
+  xhr.open("PUT", `/send/${transfer.id}?${params}`);
+  xhr.setRequestHeader("Hopper-Resume-Key", transfer.key);
+  xhr.setRequestHeader("Hopper-Upload-Attempt", ++transfer.attempt);
+  xhr.onload = xhr.onerror = () => finishUpload(transfer, xhr);
+  xhr.send(offset === undefined ? file : file.slice(offset));
+}
+
+function finishUpload(transfer, xhr) {
+  if (current !== transfer || transfer.xhr !== xhr) {
     return;
   }
+  transfer.xhr = null;
   if (xhr.status === 200) {
     endTransfer(transfer, ENDINGS.delivered, true);
     return;
   }
-  endTransfer(transfer, uploadError(xhr), false);
+  // A proxy or browser can cut the request before we see the actual reply.
+  // The status comes from a separate request and tells us where to start.
+  transfer.problem = uploadError(xhr);
+  scheduleRetry(transfer, Number(xhr.getResponseHeader("Retry-After")) * 1000 || 0);
+  askStatus(transfer);
+}
+
+function scheduleRetry(transfer, minimum = 0) {
+  transfer.retryAt = performance.now() + Math.max(transfer.retryDelay, minimum);
+  transfer.retryDelay = Math.min(transfer.retryDelay * 2, MAX_RETRY_DELAY);
 }
 
 function uploadError(xhr) {
-  if (xhr.status === 408 && xhr.responseText.trim() === "upload stalled") {
-    return "The upload stalled. Check your connection and send the file again.";
+  if (xhr.status === 0 || xhr.status === 409) {
+    return ENDINGS.cancelled;
   }
   if (xhr.status === 429) {
     if (xhr.responseText.trim() === "too many transfers from this IP") {
@@ -114,30 +137,8 @@ function endTransfer(transfer, message, delivered) {
 function stopTransfer(transfer) {
   current = null;
   clearInterval(transfer.timer);
-  transfer.xhr.abort(); // does nothing if the upload has already ended
+  transfer.xhr?.abort();
   transfer.wakeLock?.release();
-}
-
-// Sometimes the browser cannot tell us why an upload ended:
-//
-// - The server has to cut the connection to stop an upload that is still running,
-//   and the browser may then report a network error and not the server's answer.
-// - Some browsers repeat a broken upload by themselves. The server refuses the
-//   copy with 409, because every ID works only once. That says nothing about what
-//   happened to the first one.
-//
-// So end the transfer at once, and then ask the server what happened. If it knows,
-// show a better message. If it does not answer, nobody is kept waiting.
-async function explainInterruption(transfer) {
-  if (current !== transfer) {
-    return;
-  }
-  endTransfer(transfer, ENDINGS.cancelled, false);
-
-  const state = await fetchStatus(transfer.id);
-  if (latest === transfer && state in ENDINGS) {
-    showEnding(ENDINGS[state], state === "delivered");
-  }
 }
 
 // newID makes the secret part of the link: 16 random bytes, written as 22
@@ -150,69 +151,93 @@ function newID() {
     .replaceAll("=", "");
 }
 
-// ---- Once a second ----
+// ---- Checking progress and reconnecting ----
 
-function tick(transfer) {
-  if (transfer.state === "sending") {
-    showProgress(transfer);
-  }
-  askStatus(transfer);
-}
-
-// The browser counts the first megabytes as uploaded while they still sit in a
-// buffer, with nobody receiving. So ask the server what is really going on.
 async function askStatus(transfer) {
   if (transfer.asking) {
     return;
   }
   transfer.asking = true;
-  const state = await fetchStatus(transfer.id);
+  const problem = transfer.problem;
+  const status = await fetchStatus(transfer.id);
   transfer.asking = false;
   if (current !== transfer) {
     return;
   }
 
-  if (state in ENDINGS) {
-    endTransfer(transfer, ENDINGS[state], state === "delivered");
-  } else if (state === "waiting" || state === "sending") {
-    showLiveState(transfer, state);
-  } else if (state === "no answer" && transfer.state !== "connecting") {
-    // Only the question got lost. The upload has its own connection and may be
-    // fine, so leave it alone. If it breaks, it will tell us itself.
-    showState("Reconnecting to Hopper. The upload goes on if it can.");
+  if (!status) {
+    showState("Reconnecting to Hopper…");
+    return;
   }
-  // "unknown" means that the upload has not reached the server yet.
+  const { state, bytes, waitingFor, offset, attempt } = status;
+  if (Object.hasOwn(ENDINGS, state)) {
+    endTransfer(transfer, ENDINGS[state], state === "delivered");
+    return;
+  }
+  if (state === "unknown") {
+    // An answer to a poll that began before the PUT failed can be stale.
+    if (problem && problem === transfer.problem) {
+      endTransfer(transfer, problem, false);
+    }
+    return;
+  }
+  if (state !== transfer.state || bytes < transfer.loaded) {
+    transfer.samples = [];
+  }
+  if (state === "sending" && bytes > transfer.loaded) {
+    transfer.retryDelay = TICK;
+  }
+  transfer.state = state;
+  transfer.loaded = bytes;
+  showLiveState(transfer, waitingFor);
+  if (state === "paused" && transfer.xhr && attempt >= transfer.attempt) {
+    // The server has already stopped this PUT. A suspended tab may still
+    // think it is running. Keep a newer PUT while the server is accepting it.
+    const oldUpload = transfer.xhr;
+    transfer.xhr = null;
+    oldUpload.abort();
+    scheduleRetry(transfer);
+  }
+  // The old socket can still look connected to Hopper after an XHR error.
+  // Ask to replace it from the latest byte we saw. Hopper will tell us if
+  // the old upload got farther, so the next retry can use the exact offset.
+  const canReplace = state === "sending" && transfer.problem;
+  const nextByte = canReplace ? bytes : offset;
+  if ((canReplace || waitingFor === "sender") && !transfer.xhr &&
+      Number.isSafeInteger(nextByte) && nextByte >= 0 && nextByte < transfer.file.size &&
+      performance.now() >= transfer.retryAt) {
+    upload(transfer, nextByte);
+  }
 }
 
-// fetchStatus returns the state that the server reports, or "no answer" if there
-// is no answer in time, or one that is not from Hopper. For example, a proxy in
-// between can have an error page of its own.
+// A status request has a deadline of its own, so a slow reply cannot hold up
+// every later check.
 async function fetchStatus(id) {
   const giveUp = new AbortController();
   const timer = setTimeout(() => giveUp.abort(), STATUS_TIMEOUT);
   try {
     const response = await fetch(`/status/${id}`, { signal: giveUp.signal });
-    const { state } = await response.json();
-    const isLive = state === "waiting" || state === "sending";
-    if (response.status === 200 && (isLive || state in ENDINGS)) {
-      return state;
+    const status = await response.json();
+    const { state } = status;
+    const isLive = ["waiting", "sending", "paused"].includes(state);
+    if (response.ok && (isLive || Object.hasOwn(ENDINGS, state))) {
+      return status;
     }
     if (response.status === 404 && state === "unknown") {
-      return state;
+      return status;
     }
   } catch {
     // No connection, too slow, or not JSON.
   } finally {
     clearTimeout(timer);
   }
-  return "no answer";
+  return null;
 }
 
 function showProgress(transfer) {
   const { file, loaded, samples } = transfer;
 
-  // Some of what has left the page is still on its way, so do not claim 100%
-  // before the server confirms the delivery.
+  // The server can measure what it wrote, and confirms completion separately.
   const percent = Math.min(99, Math.floor((loaded / file.size) * 100) || 0);
   byId("bar").value = percent;
   byId("amount").textContent =
@@ -231,24 +256,21 @@ function showProgress(transfer) {
 
 // ---- What the page shows ----
 
-// showLiveState shows a transfer that is waiting or sending.
-function showLiveState(transfer, state) {
-  if (state !== transfer.state) {
-    transfer.state = state;
-    transfer.samples = [];
-  }
-
-  // Not before "waiting": until then, the link leads to "this link has expired".
-  // And not after it, because then the link is used up.
+function showLiveState(transfer, waitingFor) {
+  const { state } = transfer;
   byId("share").hidden = state !== "waiting";
-  byId("progress").hidden = state !== "sending";
+  byId("progress").hidden = state === "waiting";
   if (state === "waiting") {
     showState("Waiting for the other person to open the link and press Download.");
-  } else {
+    return;
+  }
+  showProgress(transfer);
+  if (state === "sending") {
     showState("Sending");
-    if (transfer.samples.length === 0) {
-      showProgress(transfer);
-    }
+  } else if (waitingFor === "receiver") {
+    showState("The other person's download was interrupted. Waiting for them to press Resume in their downloads.");
+  } else {
+    showState("Upload interrupted. Reconnecting…");
   }
 }
 
@@ -425,6 +447,12 @@ async function keepScreenOn(transfer) {
 document.addEventListener("visibilitychange", () => {
   if (current && document.visibilityState === "visible") {
     keepScreenOn(current);
-    tick(current);
+    askStatus(current);
+  }
+});
+
+window.addEventListener("online", () => {
+  if (current) {
+    askStatus(current);
   }
 });
