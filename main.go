@@ -26,6 +26,7 @@ func main() {
 	maxTransfersPerIP := flag.Int("max-transfers-per-ip", defaultMaxTransfersPerIP, "maximum number of waiting, running and paused transfers per client IP")
 	maxFileSize := flag.Int64("max-file-size", 0, "maximum file size in bytes (0 means no limit)")
 	trustProxy := flag.Bool("trust-proxy", false, "use the client IP supplied by a reverse proxy on loopback")
+	stateFile := flag.String("state-file", "", "file for remembering used links across restarts")
 	flag.Parse()
 	if *idle <= 0 || *resumeWait <= 0 || *maxTransfers <= 0 || *maxTransfersPerIP <= 0 || *maxFileSize < 0 {
 		log.Fatal("-idle, -resume-wait, -max-transfers, and -max-transfers-per-ip must be positive; -max-file-size must be nonnegative")
@@ -37,6 +38,9 @@ func main() {
 	defer stop()
 
 	rl := newRelay(ctx.Done())
+	if err := rl.loadUsedLinks(*stateFile); err != nil {
+		log.Fatalf("used links: %v", err)
+	}
 	rl.idle = *idle
 	rl.resumeWait = *resumeWait
 	rl.maxTransfers = *maxTransfers
@@ -76,7 +80,9 @@ func main() {
 	// Close then cuts off any that are still not done.
 	graceCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
-	if err := server.Shutdown(graceCtx); err != nil {
+	err := server.Shutdown(graceCtx)
+	rl.saveStoppedTransfers()
+	if err != nil {
 		log.Printf("cutting off unfinished transfers: %v", err)
 		server.Close()
 	}

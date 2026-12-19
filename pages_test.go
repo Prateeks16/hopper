@@ -61,6 +61,7 @@ func TestPagesAndFiles(t *testing.T) {
 	}{
 		{"/", "text/html; charset=utf-8", "Choose a file"},
 		{"/static/send.js", "text/javascript; charset=utf-8", "XMLHttpRequest"},
+		{"/static/qr.js", "text/javascript; charset=utf-8", "qrMatrix"},
 		{"/static/receive.js", "text/javascript; charset=utf-8", "Download started"},
 		{"/static/style.css", "text/css; charset=utf-8", "--accent"},
 		{"/static/favicon.svg", "image/svg+xml", "<svg"},

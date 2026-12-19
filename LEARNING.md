@@ -1,6 +1,6 @@
 # Hopper, step 1: a live transfer
 
-Step 1 is the engine that moves the file. [Step 2](#step-2-the-web-page) is the web page on top of it. [Resume](#step-3-resume) adds a way to reconnect, and [Step 4](#step-4-getting-ready-for-the-internet) adds server limits and a way to deploy it.
+Step 1 is the engine that moves the file. [Step 2](#step-2-the-web-page) is the web page on top of it. [Resume](#step-3-resume) adds a way to reconnect, and [Step 4](#step-4-getting-ready-for-the-internet) adds server limits and a way to deploy it. [Step 5](#step-5-qr-codes-and-used-links) adds a QR code and keeps used links from reopening after a restart.
 
 One person uploads a file to the server under an ID, and another person downloads it with the same ID. Both are online at the same time, and the server passes the bytes straight from one to the other. It never writes the file to disk and never holds the whole file in memory, so a 10 GB file costs no more memory than a 10 KB one.
 
@@ -618,3 +618,93 @@ alarm cancelled: true
 ```
 
 **In Hopper:** `releasePause` stops the timer when the transfer moves on. The alarm takes the map lock and checks that it still belongs to the current pause in case it started just as the new upload arrived.
+
+# Step 5: QR codes and used links
+
+The send page turns the link you can copy into a QR code right in your browser. With `-state-file`, Hopper saves a short note for each used link so it can refuse a repeat upload after restarting. The note contains a hash of the ID, the final state, and the expiry time.
+
+## New Go ideas
+
+Save each example as its own `main.go` and run `go run main.go`. The last two examples leave a small text file in the current folder.
+
+### 1. Use a hash as a lookup key
+
+A SHA-256 hash is a 32-byte fingerprint. Hopper can test whether an incoming ID matches a saved fingerprint without writing the ID to disk.
+
+```go
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+)
+
+func main() {
+	id := []byte("hello")
+	hash := sha256.Sum256(id)
+	outcomes := map[[32]byte]string{hash: "delivered"}
+	fmt.Printf("%x\n%s\n", hash, outcomes[sha256.Sum256(id)])
+}
+```
+
+```text
+2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+delivered
+```
+
+**In Hopper**, `linkHash` gives the state file a lookup key. `add` and `status` use that key to find a saved outcome.
+
+### 2. Append a line to a file
+
+`O_APPEND` puts each write at the end. Hopper can add a new outcome without copying all the previous lines.
+
+```go
+package main
+
+import "os"
+
+func main() {
+	os.WriteFile("notes.txt", []byte("first\n"), 0600)
+	f, err := os.OpenFile("notes.txt", os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		panic(err)
+	}
+	f.WriteString("second\n")
+	f.Close()
+	data, _ := os.ReadFile("notes.txt")
+	os.Stdout.Write(data)
+}
+```
+
+```text
+first
+second
+```
+
+**In Hopper**, `usedLinkFile.append` opens the state file, writes one line and closes the file before the transfer handler returns.
+
+### 3. Replace a file after the new copy is ready
+
+Write the replacement beside the old file, close it, and rename it over the old one. If the write is interrupted, the old file is still there.
+
+```go
+package main
+
+import "os"
+
+func main() {
+	os.WriteFile("outcomes.txt", []byte("old\n"), 0600)
+	os.WriteFile("next.txt", []byte("still live\n"), 0600)
+	if err := os.Rename("next.txt", "outcomes.txt"); err != nil {
+		panic(err)
+	}
+	data, _ := os.ReadFile("outcomes.txt")
+	os.Stdout.Write(data)
+}
+```
+
+```text
+still live
+```
+
+**In Hopper**, `usedLinkFile.rewrite` copies the unexpired outcomes to a temporary file. It replaces the state file only after the copy is written and closed.

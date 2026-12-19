@@ -5,7 +5,8 @@ After=network.target
 [Service]
 User=hopper
 Group=hopper
-ExecStart=/usr/local/bin/hopper -addr 127.0.0.1:8080 -trust-proxy
+StateDirectory=hopper
+ExecStart=/usr/local/bin/hopper -addr 127.0.0.1:8080 -trust-proxy -state-file /var/lib/hopper/used-links
 Restart=on-failure
 RestartSec=2s
 # Hopper gives active transfers ten seconds to finish after SIGTERM.

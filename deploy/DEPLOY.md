@@ -131,7 +131,9 @@ curl --fail http://127.0.0.1:8080/healthz
 sudo journalctl -u hopper -n 20 --no-pager
 ```
 
-If you changed the unit, copy it again and run `sudo systemctl daemon-reload` before the restart. If you edited the Caddyfile, validate and reload Caddy as above. Hopper forgets used IDs and rate counters on a restart.
+If you changed the unit, copy it again and run `sudo systemctl daemon-reload` before the restart. If you edited the Caddyfile, validate and reload Caddy as above. Rate counters reset on restart.
+
+The service uses systemd's `StateDirectory` to make `/var/lib/hopper/used-links` writable by Hopper, which keeps the hashes and outcomes of used IDs across restarts for the remainder of their one-hour lifetime.
 
 ## Hetzner fallback
 

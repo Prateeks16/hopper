@@ -297,6 +297,7 @@ function showTransfer(transfer) {
   byId("file-size").textContent = formatSize(transfer.file.size);
   byId("link").value = `${location.origin}/r/${transfer.id}`;
   byId("copy").textContent = "Copy link";
+  drawShareQR(byId("link").value);
   showState("Connecting");
 
   byId("pick").hidden = true;
@@ -315,6 +316,65 @@ function showState(text, kind = "") {
   if (element.textContent !== text) { // screen readers read it out at each change
     element.textContent = text;
   }
+}
+
+function setQRExpanded(expanded) {
+  const button = byId("qr-toggle");
+  button.setAttribute("aria-expanded", expanded);
+  button.textContent = expanded ? "Hide QR code" : "Show QR code";
+}
+
+function drawShareQR(link) {
+  const shareQR = byId("share-qr");
+  const image = byId("qr-image");
+  shareQR.hidden = true;
+  image.replaceChildren();
+  setQRExpanded(false);
+  if (typeof qrMatrix !== "function") {
+    return;
+  }
+
+  // Use the exact URL people can copy, including any fragment. Keep it in
+  // this tab instead of asking the server to make an image.
+  let matrix;
+  try {
+    matrix = qrMatrix(link);
+  } catch (error) {
+    if (error instanceof RangeError) {
+      return; // a long URL can still be copied or shared
+    }
+    throw error;
+  }
+
+  const quiet = 4; // the white border helps a scanner find the edges
+  const size = matrix.length + quiet * 2;
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "QR code for this link");
+  svg.setAttribute("shape-rendering", "crispEdges");
+
+  // SVG fill attributes set the colors without an inline style.
+  const background = document.createElementNS(svgNS, "rect");
+  background.setAttribute("width", size);
+  background.setAttribute("height", size);
+  background.setAttribute("fill", "white");
+
+  const squares = [];
+  for (const [y, row] of matrix.entries()) {
+    for (const [x, dark] of row.entries()) {
+      if (dark) {
+        squares.push(`M${x + quiet} ${y + quiet}h1v1h-1z`);
+      }
+    }
+  }
+  const modules = document.createElementNS(svgNS, "path");
+  modules.setAttribute("fill", "black");
+  modules.setAttribute("d", squares.join(""));
+  svg.append(background, modules);
+  image.append(svg);
+  shareQR.hidden = false;
 }
 
 // formatSize follows the same rules as humanSize in pages.go.
@@ -376,6 +436,10 @@ function showPickProblem(text) {
 }
 
 // ---- Buttons ----
+
+byId("qr-toggle").addEventListener("click", (event) => {
+  setQRExpanded(event.currentTarget.getAttribute("aria-expanded") === "false");
+});
 
 byId("copy").addEventListener("click", async () => {
   const link = byId("link");

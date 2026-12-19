@@ -4,15 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hopper: send a big file</title>
-  <meta name="description" content="Send big files live. No account, nothing stored.">
+  <meta name="description" content="Send big files live. No account, no file storage.">
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/qr.js" defer></script>
   <script src="/static/send.js" defer></script>
 </head>
 <body>
   <header>
     <h1>Hopper</h1>
-    <p>Send big files live. No account, nothing stored.</p>
+    <p>Send big files live. No account, no file storage.</p>
   </header>
 
   <main>
@@ -41,6 +42,13 @@
         <div class="buttons">
           <button id="copy" type="button" class="button">Copy link</button>
           <button id="share-button" type="button" class="button secondary" hidden>Share</button>
+        </div>
+        <div id="share-qr" hidden>
+          <button id="qr-toggle" type="button" class="button secondary" aria-expanded="false" aria-controls="qr-panel">Show QR code</button>
+          <div id="qr-panel">
+            <div id="qr-image"></div>
+            <p class="hint">Scan with your phone's camera to open the link.</p>
+          </div>
         </div>
       </div>
 

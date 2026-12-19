@@ -191,6 +191,30 @@ header p {
   text-overflow: ellipsis;
 }
 
+#qr-image svg {
+  display: block;
+  width: 224px;
+  max-width: 100%;
+  height: auto;
+  margin: 0.75rem 0 0.25rem;
+  forced-color-adjust: none;
+}
+
+#qr-toggle {
+  display: none;
+  margin-bottom: 1rem;
+}
+
+@media (max-width: 40rem) {
+  #qr-toggle {
+    display: inline-block;
+  }
+
+  #qr-toggle[aria-expanded="false"] + #qr-panel {
+    display: none;
+  }
+}
+
 .state {
   font-weight: 600;
 }

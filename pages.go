@@ -162,6 +162,9 @@ func (rl *relay) status(id string) statusInfo {
 
 	rec := rl.records[id]
 	if rec == nil {
+		if state := rl.usedLinks.state(id); state != "" {
+			return statusInfo{State: state}
+		}
 		return statusInfo{State: "unknown"}
 	}
 	status := statusInfo{State: rec.state}

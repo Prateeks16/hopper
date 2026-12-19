@@ -142,6 +142,7 @@ type relay struct {
 	// The habit is to put the mutex directly above what it protects.
 	mu             sync.Mutex
 	records        map[string]*record // by ID
+	usedLinks      *usedLinkFile      // by ID hash, when a state file is set
 	active         int                // transfers waiting, sending, or paused
 	activeByClient map[netip.Addr]int
 
@@ -190,8 +191,11 @@ func (rl *relay) add(t *transfer, attempt int64) int {
 	rl.mu.Lock()
 	defer rl.mu.Unlock() // defer runs this when the function returns, on any path
 
-	if _, exists := rl.records[t.id]; exists {
+	if rl.records[t.id] != nil || rl.usedLinks.state(t.id) != "" {
 		return http.StatusConflict
+	}
+	if rl.usedLinks != nil && rl.usedLinks.closed {
+		return http.StatusServiceUnavailable
 	}
 	if rl.maxFileSize > 0 && t.size > rl.maxFileSize {
 		return http.StatusRequestEntityTooLarge
@@ -214,7 +218,7 @@ func (rl *relay) giveUp(id string, reason error) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	if rl.records[id].state != stateWaiting {
+	if rec := rl.records[id]; rec == nil || rec.state != stateWaiting {
 		return false
 	}
 	rl.end(id, reason)
@@ -228,7 +232,6 @@ func (rl *relay) end(id string, err error) {
 	t := rec.transfer
 	rec.releasePause(err)
 	client := t.client
-	rl.records[id] = &record{state: finalState(err)}
 	rl.active--
 	rl.activeByClient[client]--
 	if rl.activeByClient[client] == 0 {
@@ -237,7 +240,14 @@ func (rl *relay) end(id string, err error) {
 	if !t.started.IsZero() {
 		logEnd(t, rec.bytes, t.started, err)
 	}
+	state := finalState(err)
+	if rl.usedLinks != nil {
+		delete(rl.records, id)
+		rl.saveUsedLink(id, state)
+		return
+	}
 
+	rl.records[id] = &record{state: state}
 	// AfterFunc is like setting an alarm: it runs our function later, in its own
 	// goroutine. Every note gets its own alarm, so old ones never pile up.
 	time.AfterFunc(rl.keepOutcome, func() {
@@ -256,7 +266,7 @@ func (rl *relay) peek(id string) (t *transfer, state string) {
 
 	rec := rl.records[id]
 	if rec == nil {
-		return nil, ""
+		return nil, rl.usedLinks.state(id)
 	}
 	return rec.transfer, rec.state
 }

@@ -1,13 +1,13 @@
 # Hopper
 
-Send a large file to someone with a link. The file streams live from the sender, through a small Go server, to the receiver. The server never stores it.
+Send a large file to someone with a link. The file streams live from the sender, through a small Go server, to the receiver. Hopper never stores file contents or names on disk. With `-state-file`, it records only SHA-256 hashes of used link IDs, their final states, and when the one-hour record expires.
 
 > **Status:** Hopper supports live transfers with resume. See the [deployment guide](deploy/DEPLOY.md) for the HTTPS setup and checks to run on the VM.
 
 ## How it works
 
 ```
-sender  --PUT /send/{id}-->  server (io.Pipe, nothing stored)  --GET /d/{id}-->  receiver
+sender  --PUT /send/{id}-->  server (io.Pipe, live stream)  --GET /d/{id}-->  receiver
 ```
 
 1. The send page makes a random ID and starts uploading the file under it. The upload waits until someone asks for that ID.
@@ -27,7 +27,7 @@ go run .
 Open <http://localhost:8080> in a browser:
 
 1. Choose a file, or drop it on the page.
-2. Copy the link and give it to the other person. On this computer, open it in a second window.
+2. Copy the link and give it to the other person, or scan the QR code below it with your phone's camera. On a small screen, press **Show QR code** first. For a phone to open the link, it must be able to reach the address shown.
 3. Keep the page open. The file starts moving when the other person presses Download.
 
 Each link is for one transfer. Opening the link page leaves the file available, including when a chat app opens the page to make a preview. If a download is interrupted and the browser has no Resume button, reopen the link and press **Download** to start that download from byte zero.
@@ -49,6 +49,7 @@ The server listens on `localhost:8080`, so only your own computer can reach it. 
 | `-max-transfers-per-ip` | `5` | Waiting, running, and paused transfer slots per public IPv4 address or IPv6 /64. |
 | `-max-file-size` | `0` | Maximum file size in bytes. Zero allows files of any size. |
 | `-trust-proxy` | `false` | Use the last `X-Forwarded-For` address from a loopback peer. Enable it with Caddy on the same machine and bind Hopper to `127.0.0.1`. |
+| `-state-file` | empty | File for keeping used links across restarts. Use a writable path in an existing directory. Hopper drops expired entries on startup and when it compacts the file. |
 
 Each public IPv4 address or IPv6 /64 gets 60 upload attempts per UTC hour, 120 page, static, and download requests per minute, and a separate allowance of 600 status requests per minute. A sending tab uses about 60 status requests per minute. People behind the same public IPv4 address or on the same IPv6 /64 share the quotas and transfer slots.
 
@@ -117,7 +118,7 @@ Active status includes `bytes`, Hopper's position in the current download respon
 
 While `waitingFor` is `receiver`, the offset is informational. The returning receiver chooses the resume point and the status changes to `waitingFor: "sender"`. This uses the time remaining in the receiver's pause.
 
-The final states can be read for one hour after the end, unless the server restarts:
+The final states can be read for one hour after the end. With `-state-file`, used links stay used for the remainder of that hour across restarts.
 
 | State | Meaning |
 |---|---|
@@ -135,6 +136,7 @@ The final states can be read for one hour after the end, unless the server resta
 ```sh
 go vet ./...
 go test ./...
+node --test jstest/qr.test.cjs
 ```
 
 The tests cover resume in both directions, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available.
@@ -149,6 +151,9 @@ Hopper is also a project for learning Go. [LEARNING.md](LEARNING.md) explains wh
 - [x] **Step 2:** a web page to send and receive, with no install
 - [x] **Step 4:** public server limits and an HTTPS deployment guide
 - [x] **Step 3:** resume after a dropped connection
+- [x] **Step 5:** QR link sharing and used links that survive a restart
+- [ ] Send several files or a folder as a ZIP
+- [ ] Encrypt browser transfers end to end
 
 Later: direct device-to-device transfers, and links that still work when the sender is offline.
 
