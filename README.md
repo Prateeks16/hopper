@@ -1,8 +1,8 @@
 # Hopper
 
-Send a large file, several files, or a folder to someone with a link. The download streams live from the sender, through a small Go server, to the receiver. Hopper never stores file contents or names on disk. With `-state-file`, it records only SHA-256 hashes of used link IDs, their final states, and when the one-hour record expires.
+Send a large file, several files, or a folder to someone with a link. The download streams live from the sender, through a small Go server, to the receiver. Files sent from the web page are encrypted end to end: the sender's browser encrypts them, the receiver's browser decrypts them, and the key is in the part of the link after `#`, which never reaches the server. Hopper never stores file contents or names on disk. With `-state-file`, it records only SHA-256 hashes of used link IDs, their final states, and when the one-hour record expires.
 
-> **Status:** Hopper supports live transfers with resume. See the [deployment guide](deploy/DEPLOY.md) for the HTTPS setup and checks to run on the VM.
+> **Status:** Hopper supports live transfers with resume and end-to-end encryption. See the [deployment guide](deploy/DEPLOY.md) for the HTTPS setup and checks to run on the VM.
 
 ## How it works
 
@@ -12,9 +12,10 @@ sender  --PUT /send/{id}-->  server (io.Pipe, live stream)  --GET /d/{id}-->  re
 
 1. The send page makes a random ID. For several files or a folder, it prepares one ZIP in the browser. The upload waits until someone asks for that ID.
 2. The receiver opens the link, `/r/{id}`, and presses Download. The bytes go straight from the sender's upload into the receiver's download.
-3. The pipe passes one piece at a time. In a local 1 GiB resume check, Hopper peaked at about 53 MiB of working set.
+3. The send page encrypts the file in the browser and uploads it in parts of about 16 MiB. The receive page decrypts it as it arrives; in Chrome, Edge and Firefox a service worker writes it straight to the downloads folder. The server only sees encrypted bytes and their size.
+4. The pipe passes one piece at a time. In a local 1 GiB resume check, Hopper peaked at about 53 MiB of working set.
 
-If the sender's connection drops during the copy, the download waits while the send tab reconnects and continues from the last byte Hopper sent. If the download fails, open the browser's downloads list and press **Resume** while the send tab is still open. The browser can keep fewer bytes than Hopper sent, so Hopper asks the sender to resend from where the browser stopped. A reconnect with the right credentials can replace an old connection that still looks open to Hopper.
+If the sender's connection drops during the copy, the download waits while the send tab reconnects and continues from the last byte Hopper sent. If the receiver's connection drops, their page reconnects by itself and continues from the last piece it checked, while both tabs stay open. For plain `curl` transfers, press **Resume** in the browser's downloads list instead. The browser can keep fewer bytes than Hopper sent, so Hopper asks the sender to resend from where the browser stopped. A reconnect with the right credentials can replace an old connection that still looks open to Hopper.
 
 ## Try it
 
@@ -31,6 +32,8 @@ Open <http://localhost:8080> in a browser:
 3. Keep the page open. The file starts moving when the other person presses Download.
 
 One file selected on its own is sent as-is. Several files or a folder become one uncompressed ZIP that keeps the folder structure, with up to 10,000 files. Empty folders are skipped. The browser reads the files during preparation and again as it uploads. Share the link as soon as it appears. If the recipient opens it during preparation, the page checks for the download for up to 10 minutes. They can also press **Check again**. On phones without a folder picker, choose the files individually.
+
+**Who can receive big encrypted files:** Chrome, Edge and Firefox on a computer or Android save the download as it arrives, whatever its size. Browsers without service workers (some private windows, some in-app browsers) decrypt in memory, up to 1 GB. iPhone Safari has not been tested yet; until it is, use a computer for files over 1 GB. The receiver must keep the tab open until the download finishes.
 
 Each link is for one transfer. Opening the link page leaves the file available, including when a chat app opens the page to make a preview. If a download is interrupted and the browser has no Resume button, reopen the link and press **Download** to start that download from byte zero.
 
@@ -82,11 +85,14 @@ A command-line sender can opt in to resume by including `Hopper-Resume-Key` and 
 | `GET /` | The page for sending a file. |
 | `GET /r/{id}` | File name, size, and a Download button. Available while the transfer waits for its receiver. Opening the page leaves the download available. |
 | `GET /status/{id}` | How the transfer is doing, for example `{"state":"sending","bytes":524288}`. 404 with `{"state":"unknown"}` for an unknown ID. |
-| `GET /static/{file}` | Styles, scripts and the icon. |
+| `GET /static/{file}` | Styles, scripts and the icon. `sw.js` is served with `Service-Worker-Allowed: /dl/`, so the service worker can only handle `/dl/` addresses. |
+| `GET /dl/{token}` | Answered inside the browser by the service worker, which streams the decrypted file. If the request reaches the server instead, it gets `404`. |
 | `GET /healthz` | Returns `200` and `ok` without using a rate-limit allowance. |
 | `PUT /send/{id}?name=<file name>` | Start a transfer and wait up to 10 minutes for a receiver. `id` is 1 to 64 letters, digits, `-` or `_`. The server makes the optional `name` safe for the receiver. |
 | `PUT /send/{id}?offset=N` | Resume a paused upload or replace one whose connection still appears active. Supply the original resume key and exactly `size - N` bytes in `Content-Length`, starting at byte `N` of the original file. The original name still applies. |
 | `GET /d/{id}` | The first accepted GET sends the whole file with `200`, even with a `Range` header. A returning receiver can send `Range: bytes=M-` for the remainder. A plain GET while waiting for the receiver starts from byte zero. |
+
+**Encrypted uploads (the web page):** the file is sent as parts. Each part is a `PUT /send/{id}` with `Content-Range: bytes start-end/total` (end inclusive), a matching `Content-Length`, the resume key and an attempt number. The first part creates the transfer and must start at byte 0; every later part must start exactly where the download has got to. When a part ends before the end of the file, the download stays open and waits up to `-idle` for the next part, then pauses as for a dropped connection. The `Hopper-Meta` header (at most 1 KB, base64url) carries the encrypted file name, size and type; Hopper stores it with the transfer, puts it only into the receive page, and names the download `hopper-encrypted.bin`. Fetching an encrypted transfer with `curl` gives that encrypted file, which only the receive page can open. Uploads without `Content-Range` are plain transfers, as below.
 
 To enable resume, the initial PUT supplies a positive `Content-Length` and a `Hopper-Resume-Key` header containing 16 random bytes encoded as unpadded base64url. Keep the key private and reuse it for every resumed PUT. Hopper keeps a hash of the key. Keyless and chunked uploads use the live relay with final errors on interruption.
 
@@ -138,10 +144,10 @@ The final states can be read for one hour after the end. With `-state-file`, use
 ```sh
 go vet ./...
 go test ./...
-node --test
+node --test jstest/
 ```
 
-The tests cover resume in both directions, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available, and that QR codes and ZIP archives have the expected byte layout.
+The tests cover resume in both directions, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available, and that QR codes and ZIP archives have the expected byte layout. For encryption, Go opens what the browser code encrypted, and the Node tests check that altered, reordered or cut-off records fail, and that a dropped download reconnects from the last checked record.
 
 ## Learning from the code
 
@@ -155,7 +161,7 @@ Hopper is also a project for learning Go. [LEARNING.md](LEARNING.md) explains wh
 - [x] **Step 3:** resume after a dropped connection
 - [x] **Step 5:** QR link sharing and used links that survive a restart
 - [x] **Step 6:** send several files or a folder as a ZIP
-- [ ] Encrypt browser transfers end to end
+- [x] **Step 7:** end-to-end encryption for transfers sent from the web page
 
 Later: direct device-to-device transfers, and links that still work when the sender is offline.
 

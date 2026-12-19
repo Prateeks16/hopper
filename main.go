@@ -107,8 +107,9 @@ func routes(rl *relay) http.Handler {
 	mux.HandleFunc("GET /static/{file}", page(handleStatic))
 
 	// The file itself (relay.go).
-	mux.HandleFunc("PUT /send/{id}", rl.uploadLimit.wrap(rl.trustProxy, rl.handleSend))
+	mux.HandleFunc("PUT /send/{id}", rl.handleSend)
 	mux.HandleFunc("GET /d/{id}", page(rl.handleReceive))
+	mux.HandleFunc("GET /dl/{token}", page(handleDownloadWorker))
 
 	mux.HandleFunc("GET /hello/{name}", page(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "Hi %s\n", r.PathValue("name"))

@@ -105,6 +105,8 @@ type transfer struct {
 	resumable bool
 	keyHash   [sha256.Size]byte
 	etag      string
+	parts     bool
+	meta      string // encrypted file details, used only on the receive page
 
 	// claimed is closed when a receiver takes this transfer. A channel that
 	// only gets closed, never sent to, is Go's usual "it happened" signal.
@@ -273,6 +275,13 @@ func (rl *relay) peek(id string) (t *transfer, state string) {
 
 // handleSend serves PUT /send/{id}. The request body is the file.
 func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
+	if len(r.Header.Values("Content-Range")) != 0 {
+		rl.handlePart(w, r)
+		return
+	}
+	if !rl.uploadLimit.allow(w, r, rl.trustProxy) {
+		return
+	}
 	// HTTP/1.0 has no "102" replies, which waitForReceiver depends on. It is
 	// from 1996, and every current client speaks HTTP/1.1 or newer.
 	if !r.ProtoAtLeast(1, 1) {
@@ -293,7 +302,8 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 	if query.Has("offset") {
 		offset, validOffset := byteOffset(query.Get("offset"))
 		if validKey && validNumber && validOffset && len(query["offset"]) == 1 {
-			if attempt := rl.resumeUpload(r.Context(), id, keyHash, offset, r.ContentLength, number); attempt != nil {
+			span := uploadSpan{offset: offset, length: r.ContentLength}
+			if attempt := rl.resumeUpload(r.Context(), id, keyHash, span, number); attempt != nil {
 				sent, err := rl.sendBody(w, r, attempt)
 				replyToSender(w, sent, err)
 				return
@@ -315,17 +325,36 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rl.startUpload(w, r, id, keyHash, validKey, number, uploadSpan{length: r.ContentLength})
+}
+
+func (rl *relay) startUpload(w http.ResponseWriter, r *http.Request, id string, keyHash [sha256.Size]byte, validKey bool, number int64, span uploadSpan) {
+	size := span.length
+	if span.isPart() {
+		size = span.total
+	}
+	meta, valid := uploadMetadata(r.Header)
+	if !valid || (meta != "" && (!validKey || size < 16)) {
+		refuseUpload(w, "invalid encrypted metadata or upload size", http.StatusBadRequest)
+		return
+	}
+	name := encryptedFileName
+	if meta == "" {
+		name = safeFileName(r.URL.Query().Get("name"))
+	}
 	attempt := newUploadAttempt()
 	t := &transfer{
 		id:        id,
-		name:      safeFileName(query.Get("name")),
-		size:      r.ContentLength,
+		name:      name,
+		size:      size,
 		client:    clientKey(clientIP(r, rl.trustProxy)),
 		started:   time.Now(),
 		first:     attempt,
-		resumable: validKey && r.ContentLength > 0,
+		resumable: validKey && size > 0,
 		keyHash:   keyHash,
 		claimed:   make(chan struct{}),
+		parts:     span.isPart(),
+		meta:      meta,
 	}
 	if t.resumable {
 		t.etag = newETag()

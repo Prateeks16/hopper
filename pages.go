@@ -78,7 +78,22 @@ func handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
+	if file == "sw.js" {
+		// A service worker may only handle addresses below its own folder,
+		// unless the server allows more. Allow exactly /dl/, the encrypted
+		// download addresses, and nothing else on the site.
+		w.Header().Set("Service-Worker-Allowed", "/dl/")
+	}
 	w.Write(content)
+}
+
+// handleDownloadWorker answers GET /dl/{token} when the browser's service worker
+// did not take the request (see web/static/sw.js). The worker normally answers
+// these addresses itself, inside the browser, so reaching the server means the
+// download cannot start this way. The receive page notices and tries another.
+func handleDownloadWorker(w http.ResponseWriter, r *http.Request) {
+	setPageHeaders(w)
+	http.Error(w, "Open the download from its Hopper link.", http.StatusNotFound)
 }
 
 // handleReceivePage serves GET /r/{id}, the link that the sender shares.
@@ -104,9 +119,9 @@ func (rl *relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
 	// names start with a capital letter because html/template is another package,
 	// and other packages can only see capitalised names.
 	renderPage(w, http.StatusOK, "receive.html", struct {
-		ID, Name, Size string
-		Resumable      bool
-	}{t.id, t.name, humanSize(t.size), t.resumable})
+		ID, Name, Size, Meta string
+		Resumable            bool
+	}{t.id, t.name, humanSize(t.size), t.meta, t.resumable})
 }
 
 func (rl *relay) availableDownload(id string) (t *transfer, unknown bool) {
@@ -179,7 +194,7 @@ func (rl *relay) status(id string) statusInfo {
 		bytes := rec.bytes // copy the number while holding the lock
 		status.Bytes = &bytes
 		status.Attempt = rec.attempt
-		if rec.pause != nil {
+		if rec.pause != nil && !rec.pause.between {
 			status.WaitingFor = rec.pause.waitingFor
 			status.Offset = &bytes
 			status.Pause = rec.pauses

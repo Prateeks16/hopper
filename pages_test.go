@@ -65,6 +65,9 @@ func TestPagesAndFiles(t *testing.T) {
 		{"/static/zip.js", "text/javascript; charset=utf-8", "makeZip"},
 		{"/static/receive.js", "text/javascript; charset=utf-8", "Download started"},
 		{"/static/gone.js", "text/javascript; charset=utf-8", "checkForDownload"},
+		{"/static/crypt.js", "text/javascript; charset=utf-8", "encryptRange"},
+		{"/static/download.js", "text/javascript; charset=utf-8", "decryptedStream"},
+		{"/static/sw.js", "text/javascript; charset=utf-8", "respondWith"},
 		{"/static/style.css", "text/css; charset=utf-8", "--accent"},
 		{"/static/favicon.svg", "image/svg+xml", "<svg"},
 	} {
@@ -80,6 +83,28 @@ func TestPagesAndFiles(t *testing.T) {
 		}
 		checkPageHeaders(t, response)
 	}
+}
+
+// The service worker may only take /dl/ addresses, so it can never answer
+// for the pages, the status or the encrypted bytes themselves.
+func TestServiceWorkerScope(t *testing.T) {
+	url := startServer(t, newRelay(nil))
+
+	response, _ := readPage(t, url+"/static/sw.js")
+	if got := response.Header.Get("Service-Worker-Allowed"); got != "/dl/" {
+		t.Errorf("sw.js: Service-Worker-Allowed = %q, want /dl/", got)
+	}
+	response, _ = readPage(t, url+"/static/send.js")
+	if got := response.Header.Get("Service-Worker-Allowed"); got != "" {
+		t.Errorf("send.js: Service-Worker-Allowed = %q, want none", got)
+	}
+
+	// Reaching the server at /dl/ means the worker did not take the request.
+	response, body := readPage(t, url+"/dl/abcdefghijklmnopqrstuv")
+	if response.StatusCode != http.StatusNotFound || !strings.Contains(body, "Hopper link") {
+		t.Errorf("/dl/: status %d, body %q; want 404 with a hint", response.StatusCode, body)
+	}
+	checkPageHeaders(t, response)
 }
 
 func TestUnknownPathsGet404(t *testing.T) {

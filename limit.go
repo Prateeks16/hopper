@@ -72,20 +72,26 @@ func clientKey(ip netip.Addr) netip.Addr {
 
 func (l *rateLimit) wrap(trustProxy bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		retry := l.retryAfter(clientIP(r, trustProxy))
-		if retry == 0 {
+		if l.allow(w, r, trustProxy) {
 			next(w, r)
-			return
 		}
-		seconds := (retry + time.Second - 1) / time.Second // round up
-		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
-		w.Header().Set("Cache-Control", "no-store")
-		if r.Method == http.MethodPut {
-			refuseUpload(w, "too many requests", http.StatusTooManyRequests)
-			return
-		}
+	}
+}
+
+func (l *rateLimit) allow(w http.ResponseWriter, r *http.Request, trustProxy bool) bool {
+	retry := l.retryAfter(clientIP(r, trustProxy))
+	if retry == 0 {
+		return true
+	}
+	seconds := (retry + time.Second - 1) / time.Second // round up
+	w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodPut {
+		refuseUpload(w, "too many requests", http.StatusTooManyRequests)
+	} else {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 	}
+	return false
 }
 
 func clientIP(r *http.Request, trustProxy bool) netip.Addr {

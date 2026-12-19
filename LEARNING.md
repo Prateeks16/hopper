@@ -726,3 +726,108 @@ The send page packs the files into one ZIP in the browser. The archive stores th
 - ZIP64 uses wider numbers when a size, byte position, or entry count reaches the limit of a regular ZIP field.
 
 Read `makeZip` in **`web/static/zip.js`**, then `prepareUpload` and `upload` in **`web/static/send.js`**. The Go relay handles a ZIP like any other download, so its byte count and size limit already include the entire archive. On an unknown link, **`web/static/gone.js`** checks for the transfer and reloads the current address when it finds one.
+
+# Step 7: End-to-end encryption
+
+Files sent from the web page are now encrypted in the sender's browser and decrypted in the receiver's browser. The key travels in the link after `#`, and browsers never send that part to any server, so Hopper relays bytes it cannot read. Plain `curl` uploads still work as before, without encryption.
+
+```text
+            the link: https://host/r/{id}#{key}
+                                  |        |
+sender's browser ----------- server ----------- receiver's browser
+ has the key,          sees {id}, sizes,          has the key,
+ encrypts              encrypted bytes            decrypts and checks
+                       (no key, no file name)     every record
+```
+
+The file is cut into records of 64 KiB. Each record is sealed with AES-GCM, which adds a 16-byte tag:
+
+```text
+plain:  [record 0: 64 KiB] [record 1: 64 KiB] ... [last record: 0 to 64 KiB]
+sent:   [record 0 | tag]   [record 1 | tag]   ... [last record | tag]
+nonce:  [8 bytes: record number] [4 bytes: 1 for the last record, else 0]
+```
+
+- The tag proves a record was not changed. A record that fails its check is never passed on.
+- The record number in the nonce stops records being swapped. The "last" flag stops a cut-off file from looking complete.
+- A nonce must never repeat under one key with different contents. Each link gets a new random key, and record N always gets nonce N.
+- Because record N always comes out the same, the sender can rebuild any byte range again after a disconnect. That is how resume still works.
+- The file name and size are encrypted too, in the `Hopper-Meta` header. The receive page decrypts them with the key from the link.
+
+Sending: the browser cannot stream an upload in every browser, so `send.js` sends the encrypted file in parts of about 16 MiB, each a `PUT` with a `Content-Range` header. The server joins the parts into the one download. Receiving: a service worker (`web/static/sw.js`) decrypts the stream as it arrives and hands it to the browser as a normal download, so a file of many GB never sits in memory. Where there is no service worker, the page decrypts up to 1 GB in memory instead.
+
+Read `handlePart` in **`parts.go`**, `waitBetweenParts` in **`resume.go`**, then **`web/static/crypt.js`**, `sendPart` in **`web/static/send.js`**, **`web/static/sw.js`**, `decryptedStream` in **`web/static/download.js`**, and `openEncryptedLink` in **`web/static/receive.js`**.
+
+## New Go ideas
+
+The browser does the encryption with Web Crypto, but Go has the same tools. Save each example as its own `main.go` and run `go run main.go`.
+
+### 1. Seal and open a record with AES-GCM
+
+`Seal` encrypts and adds a tag. `Open` checks the tag first and returns an error if even one bit changed.
+
+```go
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
+	"fmt"
+)
+
+func main() {
+	key := make([]byte, 32) // all zeros: fine for an example, never for real
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+
+	nonce := make([]byte, 12)
+	binary.BigEndian.PutUint64(nonce, 0)     // record number 0
+	binary.BigEndian.PutUint32(nonce[8:], 1) // 1: this is the last record
+
+	sealed := gcm.Seal(nil, nonce, []byte("hello"), nil)
+	fmt.Println(len(sealed), "bytes: 5 of text and a 16-byte tag")
+
+	opened, err := gcm.Open(nil, nonce, sealed, nil)
+	fmt.Printf("%s %v\n", opened, err)
+
+	sealed[0] ^= 1 // change one bit on the way
+	_, err = gcm.Open(nil, nonce, sealed, nil)
+	fmt.Println(err)
+}
+```
+
+```text
+21 bytes: 5 of text and a 16-byte tag
+hello <nil>
+cipher: message authentication failed
+```
+
+**In Hopper**, `crypt_test.go` uses exactly this to open what the browser code encrypted, record by record, and checks the last flag. The server itself never decrypts anything.
+
+### 2. Split a header with `strings.Cut`
+
+`strings.Cut` splits a string at the first separator and tells you if it was there. Three cuts read a `Content-Range` header.
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+func main() {
+	header := "bytes 0-15/16"
+	rest, ok := strings.CutPrefix(header, "bytes ")
+	bounds, total, _ := strings.Cut(rest, "/")
+	start, end, _ := strings.Cut(bounds, "-")
+	fmt.Println(ok, start, end, total)
+}
+```
+
+```text
+true 0 15 16
+```
+
+**In Hopper**, `partSpan` in `parts.go` reads each part's position this way, then checks it: the part must start exactly where the download has got to, and its length must match `Content-Length`.

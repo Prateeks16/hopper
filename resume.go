@@ -25,12 +25,9 @@ const (
 // A transfer owns one slot, even when neither HTTP request is running.
 //
 //	waiting -> sending -> delivered
-//	             |  ^
-//	             v  | matching PUT
-//	           paused (sender)
-//	             |  ^
-//	             v  | returning GET
-//	           paused (receiver) <- sending
+//	           sending -> between parts -> sending (matching PUT)
+//	           sending or between parts -> paused (sender) -> sending (matching PUT)
+//	           sending or any open wait -> paused (receiver) -> paused (sender) (returning GET)
 //
 // A newer keyed PUT or a GET with a matching If-Range can move an attached
 // connection through the same pause, even before its regular timeout.
@@ -39,6 +36,7 @@ const (
 // the missing side. A pause also gives an open download a signal to wait on.
 type transferPause struct {
 	waitingFor string
+	between    bool // a clean part boundary, still reported as "sending"
 	timer      *time.Timer
 	ready      chan struct{}
 	// Set before ready closes, so the waiting handler can safely read them.
@@ -66,6 +64,11 @@ func (rl *relay) pauseTransfer(rec *record, side string, reason error) error {
 	rec.state = statePaused
 	p := &transferPause{waitingFor: side, ready: make(chan struct{})}
 	rec.pause = p
+	rl.setResumeTimer(rec, p)
+	return nil
+}
+
+func (rl *relay) setResumeTimer(rec *record, p *transferPause) {
 	id := rec.transfer.id
 	p.timer = time.AfterFunc(rl.resumeWait, func() {
 		rl.mu.Lock()
@@ -76,7 +79,30 @@ func (rl *relay) pauseTransfer(rec *record, side string, reason error) error {
 			rl.end(id, errResumeWait)
 		}
 	})
-	return nil
+}
+
+// Leave the GET open between parts. If the next PUT goes missing, give the
+// sender the same resume window it would get after a dropped connection.
+func (rl *relay) waitBetweenParts(rec *record) *transferPause {
+	p := &transferPause{waitingFor: waitingForSender, between: true, ready: make(chan struct{})}
+	rec.pause = p
+	id := rec.transfer.id
+	p.timer = time.AfterFunc(rl.idle, func() {
+		rl.mu.Lock()
+		defer rl.mu.Unlock()
+		if rl.records[id] != rec || rec.pause != p {
+			return
+		}
+		if rec.pauses >= rl.maxPauses {
+			rl.end(id, errPauseLimit)
+			return
+		}
+		rec.pauses++
+		rec.state = statePaused
+		p.between = false
+		rl.setResumeTimer(rec, p)
+	})
+	return p
 }
 
 func hashResumeKey(key string) ([sha256.Size]byte, bool) {
@@ -111,21 +137,21 @@ func uploadNumber(values []string) (int64, bool) {
 	return number, len(values) == 1 && valid && number > 0
 }
 
-func (rl *relay) resumeUpload(ctx context.Context, id string, keyHash [sha256.Size]byte, offset, length, number int64) *uploadAttempt {
-	attempt, old := rl.claimUpload(id, keyHash, offset, length, number, true)
+func (rl *relay) resumeUpload(ctx context.Context, id string, keyHash [sha256.Size]byte, span uploadSpan, number int64) *uploadAttempt {
+	attempt, old := rl.claimUpload(id, keyHash, span, number, true)
 	if old != nil {
 		select {
 		case <-old:
 			// The download now knows exactly where the old copy stopped.
 			// Do not interrupt another PUT that already claimed that pause.
-			attempt, _ = rl.claimUpload(id, keyHash, offset, length, number, false)
+			attempt, _ = rl.claimUpload(id, keyHash, span, number, false)
 		case <-ctx.Done():
 		}
 	}
 	return attempt
 }
 
-func (rl *relay) claimUpload(id string, keyHash [sha256.Size]byte, offset, length, number int64, replace bool) (*uploadAttempt, <-chan struct{}) {
+func (rl *relay) claimUpload(id string, keyHash [sha256.Size]byte, span uploadSpan, number int64, replace bool) (*uploadAttempt, <-chan struct{}) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -137,7 +163,7 @@ func (rl *relay) claimUpload(id string, keyHash [sha256.Size]byte, offset, lengt
 	// Compare all bytes of the hashes, so timings do not reveal how much
 	// of a guessed key matches. The link itself is shared with the receiver.
 	if subtle.ConstantTimeCompare(t.keyHash[:], keyHash[:]) != 1 ||
-		offset >= t.size || length != t.size-offset ||
+		!span.matches(t, rec.bytes) ||
 		(number != 0 && number <= rec.attempt) {
 		return nil, nil
 	}
@@ -147,7 +173,7 @@ func (rl *relay) claimUpload(id string, keyHash [sha256.Size]byte, offset, lengt
 		rec.upload.writer.CloseWithError(errSenderLeft)
 		return nil, rec.upload.done
 	}
-	if rec.pause == nil || rec.pause.waitingFor != waitingForSender || offset != rec.bytes {
+	if rec.pause == nil || rec.pause.waitingFor != waitingForSender || span.offset != rec.bytes {
 		return nil, nil
 	}
 	attempt := newUploadAttempt()
@@ -157,6 +183,14 @@ func (rl *relay) claimUpload(id string, keyHash [sha256.Size]byte, offset, lengt
 	rec.state = stateSending
 	rec.releasePause(nil)
 	return attempt, nil
+}
+
+func (s uploadSpan) matches(t *transfer, delivered int64) bool {
+	if s.isPart() {
+		return t.parts && s.total == t.size && s.offset == delivered &&
+			(s.meta == "" || s.meta == t.meta)
+	}
+	return !t.parts && s.offset < t.size && s.length == t.size-s.offset
 }
 
 type downloadClaim struct {
@@ -303,6 +337,9 @@ func (rl *relay) finishAttempt(id string, err error) (next *transferPause, sende
 	}
 	if rec.download != nil && rec.download.stopped() {
 		err = errReceiverLeft
+	}
+	if err == nil && rec.transfer.parts && rec.bytes < rec.transfer.size {
+		return rl.waitBetweenParts(rec), nil
 	}
 	if rec.transfer.resumable {
 		switch err {

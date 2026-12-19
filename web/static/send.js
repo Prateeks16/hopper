@@ -7,6 +7,7 @@ const TICK = 1000; // milliseconds
 const STATUS_TIMEOUT = 5000; // milliseconds to wait for an answer about the status
 const SPEED_SAMPLES = 6; // one per second, so the speed covers the last 5 seconds
 const MAX_RETRY_DELAY = 15000;
+const PART_SIZE = 256 * hopperCrypt.wireRecordSize; // about 16 MiB, aligned to record ends
 
 // What to tell the sender for each way a transfer can end. The names are the
 // final states in relay.go.
@@ -39,9 +40,14 @@ let latest = null;
 // ---- Starting and ending a transfer ----
 
 function startTransfer(selection, blob = null) {
+  if (!globalThis.crypto?.subtle) {
+    showPickProblem("Sending encrypted files needs HTTPS or localhost and a browser with Web Crypto.");
+    return;
+  }
   const transfer = {
-    id: newID(),
-    key: newID(), // private to this tab, separate from the shared link
+    id: hopperCrypt.randomToken(),
+    resumeKey: hopperCrypt.randomToken(), // for the server to recognize this sender
+    linkKey: hopperCrypt.randomToken(), // shared only with the receiver
     selection,
     blob: selection.isZip ? blob : selection.entries[0].file,
     preparation: new AbortController(),
@@ -51,6 +57,9 @@ function startTransfer(selection, blob = null) {
     asking: false, // true while a status request is on its way
     wakeLock: null, // keeps the screen on, see keepScreenOn
     xhr: null,
+    preparingPart: false,
+    nextPart: null,
+    uploadPosition: 0,
     problem: "",
     attempt: 0, // increased for each new PUT, including retries
     retryDelay: TICK,
@@ -58,7 +67,7 @@ function startTransfer(selection, blob = null) {
     timer: 0,
   };
   current = transfer;
-  latest = transfer;
+  latest = { selection, blob: transfer.blob };
 
   showTransfer(transfer);
   keepScreenOn(transfer);
@@ -82,6 +91,7 @@ async function prepareUpload(transfer) {
     });
     if (current === transfer) {
       transfer.blob = blob;
+      latest.blob = blob;
       showState("Connecting");
       beginUpload(transfer);
     }
@@ -93,37 +103,109 @@ async function prepareUpload(transfer) {
   }
 }
 
-function beginUpload(transfer) {
-  upload(transfer);
-  transfer.timer = setInterval(() => askStatus(transfer), TICK);
-  askStatus(transfer);
+async function beginUpload(transfer) {
+  try {
+    const keys = await hopperCrypt.deriveKeys(transfer.linkKey);
+    const { blob, selection } = transfer;
+    transfer.size = hopperCrypt.ciphertextSize(blob.size);
+    transfer.dataKey = keys.data;
+    transfer.meta = await hopperCrypt.sealMetadata(keys.meta, {
+      name: selection.name,
+      size: blob.size,
+      type: selection.isZip ? "application/zip" : blob.type,
+    });
+    if (current !== transfer) {
+      return;
+    }
+    upload(transfer, 0);
+    transfer.timer = setInterval(() => askStatus(transfer), TICK);
+  } catch (error) {
+    endTransfer(transfer, error.message, false);
+  }
 }
 
-function upload(transfer, offset) {
-  const { blob, selection } = transfer;
-  const params = new URLSearchParams({ name: selection.name });
-  if (offset !== undefined) {
-    params.set("offset", offset);
+function preparePart(transfer, start) {
+  const end = Math.min(start + PART_SIZE - start % PART_SIZE, transfer.size);
+  const abort = new AbortController();
+  // Save errors for the caller of takePart, including for work done ahead.
+  const result = hopperCrypt.encryptRange(transfer.blob, transfer.dataKey, start, end, abort.signal)
+    .then(bytes => ({ bytes }), error => ({ error }));
+  return { start, end, abort, result };
+}
+
+async function takePart(transfer, start) {
+  let part = transfer.nextPart;
+  if (part && part.start !== start) {
+    part.abort.abort();
+    await part.result;
+    part = null;
   }
-  // A File or ZIP Blob can be sliced at the resume offset without reading
-  // the whole download into memory.
+  if (current !== transfer) {
+    return null;
+  }
+  part ??= preparePart(transfer, start);
+  transfer.nextPart = part;
+  const { bytes, error } = await part.result;
+  transfer.nextPart = null;
+  if (current !== transfer) {
+    return null;
+  }
+  if (error) {
+    throw error;
+  }
+  return { end: part.end, bytes };
+}
+
+async function upload(transfer, start) {
+  transfer.preparingPart = true;
+  try {
+    const part = await takePart(transfer, start);
+    if (part) {
+      sendPart(transfer, start, part);
+    }
+  } catch {
+    endTransfer(transfer, "Hopper could not read or encrypt the selected files. Check that they are still available and try again.", false);
+  } finally {
+    transfer.preparingPart = false;
+  }
+}
+
+function sendPart(transfer, start, { end, bytes }) {
   const xhr = new XMLHttpRequest();
   transfer.xhr = xhr;
   transfer.problem = "";
-  xhr.open("PUT", `/send/${transfer.id}?${params}`);
-  xhr.setRequestHeader("Hopper-Resume-Key", transfer.key);
+  transfer.uploadPosition = start;
+  xhr.open("PUT", `/send/${transfer.id}`);
+  xhr.setRequestHeader("Hopper-Resume-Key", transfer.resumeKey);
   xhr.setRequestHeader("Hopper-Upload-Attempt", ++transfer.attempt);
-  xhr.onload = xhr.onerror = () => finishUpload(transfer, xhr);
-  xhr.send(offset === undefined ? blob : blob.slice(offset));
+  xhr.setRequestHeader("Hopper-Meta", transfer.meta);
+  xhr.setRequestHeader("Content-Range", `bytes ${start}-${end - 1}/${transfer.size}`);
+  xhr.upload.onprogress = ({ loaded }) => {
+    if (current === transfer && transfer.xhr === xhr) {
+      transfer.uploadPosition = start + loaded;
+      if (transfer.state === "sending") {
+        renderProgress(transfer);
+      }
+    }
+  };
+  xhr.onload = xhr.onerror = () => finishUpload(transfer, xhr, end);
+  xhr.send(bytes);
+  if (end < transfer.size) {
+    transfer.nextPart = preparePart(transfer, end);
+  }
 }
 
-function finishUpload(transfer, xhr) {
+function finishUpload(transfer, xhr, end) {
   if (current !== transfer || transfer.xhr !== xhr) {
     return;
   }
   transfer.xhr = null;
   if (xhr.status === 200) {
-    endTransfer(transfer, ENDINGS.delivered, true);
+    if (end === transfer.size) {
+      endTransfer(transfer, ENDINGS.delivered, true);
+    } else {
+      upload(transfer, end);
+    }
     return;
   }
   // A proxy or browser can cut the request before we see the actual reply.
@@ -172,25 +254,16 @@ function endTransfer(transfer, message, delivered) {
 function stopTransfer(transfer) {
   current = null;
   transfer.preparation.abort();
+  transfer.nextPart?.abort.abort();
   clearInterval(transfer.timer);
   transfer.xhr?.abort();
   transfer.wakeLock?.release();
 }
 
-// newID makes the secret part of the link: 16 random bytes, written as 22
-// characters that are safe in a URL. There are far too many to guess one.
-function newID() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return btoa(String.fromCharCode(...bytes))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replaceAll("=", "");
-}
-
 // ---- Checking progress and reconnecting ----
 
 async function askStatus(transfer) {
-  if (!transfer.blob || transfer.asking) {
+  if (!transfer.meta || transfer.asking) {
     return;
   }
   transfer.asking = true;
@@ -239,8 +312,8 @@ async function askStatus(transfer) {
   // the old upload got farther, so the next retry can use the exact offset.
   const canReplace = state === "sending" && transfer.problem;
   const nextByte = canReplace ? bytes : offset;
-  if ((canReplace || waitingFor === "sender") && !transfer.xhr &&
-      Number.isSafeInteger(nextByte) && nextByte >= 0 && nextByte < transfer.blob.size &&
+  if ((canReplace || waitingFor === "sender") && !transfer.xhr && !transfer.preparingPart &&
+      Number.isSafeInteger(nextByte) && nextByte >= 0 && nextByte < transfer.size &&
       performance.now() >= transfer.retryAt) {
     upload(transfer, nextByte);
   }
@@ -270,15 +343,20 @@ async function fetchStatus(id) {
   return null;
 }
 
-function showProgress(transfer) {
-  const { blob, loaded, samples } = transfer;
-
-  // The server can measure what it wrote, and confirms completion separately.
-  const percent = Math.min(99, Math.floor((loaded / blob.size) * 100) || 0);
+function renderProgress(transfer) {
+  const { blob, loaded, size, uploadPosition, state } = transfer;
+  const wire = state === "sending" ? Math.max(loaded, uploadPosition) : loaded;
+  const fullRecords = Math.floor(wire / hopperCrypt.wireRecordSize);
+  const partialRecord = Math.min(hopperCrypt.recordSize, wire % hopperCrypt.wireRecordSize);
+  const sent = Math.min(blob.size, fullRecords * hopperCrypt.recordSize + partialRecord);
+  const percent = Math.min(99, Math.floor(wire / size * 100));
   byId("bar").value = percent;
-  byId("amount").textContent =
-    `${percent}% (${formatSize(Math.min(loaded, blob.size))} of ${formatSize(blob.size)})`;
+  byId("amount").textContent = `${percent}% (${formatSize(sent)} of ${formatSize(blob.size)})`;
+}
 
+function showProgress(transfer) {
+  renderProgress(transfer);
+  const { loaded, samples } = transfer;
   samples.push({ time: performance.now(), loaded });
   if (samples.length > SPEED_SAMPLES) {
     samples.shift();
@@ -304,7 +382,7 @@ function showLiveState(transfer, waitingFor) {
   if (state === "sending") {
     showState("Sending");
   } else if (waitingFor === "receiver") {
-    showState("The other person's download was interrupted. Waiting for them to press Resume in their downloads.");
+    showState("The other person's download was interrupted. Waiting for their browser to reconnect.");
   } else {
     showState("Upload interrupted. Reconnecting…");
   }
@@ -335,7 +413,9 @@ function showTransfer(transfer) {
   byId("file-name").textContent = name;
   const count = entries.length;
   byId("file-size").textContent = `${count} ${count === 1 ? "file" : "files"} · ${formatSize(size)}`;
-  byId("link").value = `${location.origin}/r/${transfer.id}`;
+  // Browsers keep the part after # in the address bar and never send it in
+  // an HTTP request. Only people who get the full link can open the file.
+  byId("link").value = `${location.origin}/r/${transfer.id}#${transfer.linkKey}`;
   byId("copy").textContent = "Copy link";
   drawShareQR(byId("link").value);
   showState("Connecting");
