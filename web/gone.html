@@ -4,9 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
-  <title>Link expired - Hopper</title>
+  <title>Download unavailable - Hopper</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
+  {{if .CheckID}}<script src="/static/gone.js" defer></script>{{end}}
 </head>
 <body>
   <header>
@@ -16,11 +17,17 @@
 
   <main>
     <section class="card">
+      {{if .CheckID}}
+      <h2>This download is unavailable</h2>
+      <p>The sender may still be preparing the files. This page checks for up to 10 minutes and reloads when the download is ready.</p>
+      {{else}}
       <h2>This link has expired or was already used</h2>
       <p>Each link works once, and only while the sender keeps their Hopper page open.</p>
       <p>Ask them to send the file again and to keep the page open until you have it.</p>
+      {{end}}
       <div class="buttons">
-        <a class="button secondary" href="/">Send a file yourself</a>
+        {{if .CheckID}}<button id="check-again" type="button" class="button" data-id="{{.CheckID}}">Check again</button>{{end}}
+        <a class="button secondary" href="/">Send files yourself</a>
       </div>
     </section>
   </main>

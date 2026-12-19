@@ -1,6 +1,6 @@
 # Hopper
 
-Send a large file to someone with a link. The file streams live from the sender, through a small Go server, to the receiver. Hopper never stores file contents or names on disk. With `-state-file`, it records only SHA-256 hashes of used link IDs, their final states, and when the one-hour record expires.
+Send a large file, several files, or a folder to someone with a link. The download streams live from the sender, through a small Go server, to the receiver. Hopper never stores file contents or names on disk. With `-state-file`, it records only SHA-256 hashes of used link IDs, their final states, and when the one-hour record expires.
 
 > **Status:** Hopper supports live transfers with resume. See the [deployment guide](deploy/DEPLOY.md) for the HTTPS setup and checks to run on the VM.
 
@@ -10,7 +10,7 @@ Send a large file to someone with a link. The file streams live from the sender,
 sender  --PUT /send/{id}-->  server (io.Pipe, live stream)  --GET /d/{id}-->  receiver
 ```
 
-1. The send page makes a random ID and starts uploading the file under it. The upload waits until someone asks for that ID.
+1. The send page makes a random ID. For several files or a folder, it prepares one ZIP in the browser. The upload waits until someone asks for that ID.
 2. The receiver opens the link, `/r/{id}`, and presses Download. The bytes go straight from the sender's upload into the receiver's download.
 3. The pipe passes one piece at a time. In a local 1 GiB resume check, Hopper peaked at about 53 MiB of working set.
 
@@ -26,9 +26,11 @@ go run .
 
 Open <http://localhost:8080> in a browser:
 
-1. Choose a file, or drop it on the page.
+1. Use **Choose files** or **Choose a folder**, or drop files or folders on the page.
 2. Copy the link and give it to the other person, or scan the QR code below it with your phone's camera. On a small screen, press **Show QR code** first. For a phone to open the link, it must be able to reach the address shown.
 3. Keep the page open. The file starts moving when the other person presses Download.
+
+One file selected on its own is sent as-is. Several files or a folder become one uncompressed ZIP that keeps the folder structure, with up to 10,000 files. Empty folders are skipped. The browser reads the files during preparation and again as it uploads. Share the link as soon as it appears. If the recipient opens it during preparation, the page checks for the download for up to 10 minutes. They can also press **Check again**. On phones without a folder picker, choose the files individually.
 
 Each link is for one transfer. Opening the link page leaves the file available, including when a chat app opens the page to make a preview. If a download is interrupted and the browser has no Resume button, reopen the link and press **Download** to start that download from byte zero.
 
@@ -47,7 +49,7 @@ The server listens on `localhost:8080`, so only your own computer can reach it. 
 | `-resume-wait` | `10m` | How long a paused transfer can wait to resume. |
 | `-max-transfers` | `20` | Total slots for waiting, running, and paused transfers. |
 | `-max-transfers-per-ip` | `5` | Waiting, running, and paused transfer slots per public IPv4 address or IPv6 /64. |
-| `-max-file-size` | `0` | Maximum file size in bytes. Zero allows files of any size. |
+| `-max-file-size` | `0` | Maximum download size in bytes, including ZIP headers. Zero allows any size. |
 | `-trust-proxy` | `false` | Use the last `X-Forwarded-For` address from a loopback peer. Enable it with Caddy on the same machine and bind Hopper to `127.0.0.1`. |
 | `-state-file` | empty | File for keeping used links across restarts. Use a writable path in an existing directory. Hopper drops expired entries on startup and when it compacts the file. |
 
@@ -136,10 +138,10 @@ The final states can be read for one hour after the end. With `-state-file`, use
 ```sh
 go vet ./...
 go test ./...
-node --test jstest/qr.test.cjs
+node --test
 ```
 
-The tests cover resume in both directions, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available.
+The tests cover resume in both directions, disconnects, stalls, upload and rate limits, proxy IP handling, and unsafe file names. They also check that opening the link page leaves the file available, and that QR codes and ZIP archives have the expected byte layout.
 
 ## Learning from the code
 
@@ -152,7 +154,7 @@ Hopper is also a project for learning Go. [LEARNING.md](LEARNING.md) explains wh
 - [x] **Step 4:** public server limits and an HTTPS deployment guide
 - [x] **Step 3:** resume after a dropped connection
 - [x] **Step 5:** QR link sharing and used links that survive a restart
-- [ ] Send several files or a folder as a ZIP
+- [x] **Step 6:** send several files or a folder as a ZIP
 - [ ] Encrypt browser transfers end to end
 
 Later: direct device-to-device transfers, and links that still work when the sender is offline.

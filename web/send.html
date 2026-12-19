@@ -3,11 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hopper: send a big file</title>
+  <title>Hopper: send files</title>
   <meta name="description" content="Send big files live. No account, no file storage.">
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/qr.js" defer></script>
+  <script src="/static/zip.js" defer></script>
   <script src="/static/send.js" defer></script>
 </head>
 <body>
@@ -17,15 +18,18 @@
   </header>
 
   <main>
-    <noscript><p class="card">Hopper needs JavaScript to send a file. Please turn it on and reload.</p></noscript>
+    <noscript><p class="card">Hopper needs JavaScript to send files. Please turn it on and reload.</p></noscript>
 
-    <!-- First: choose a file. -->
     <section id="pick" class="card">
-      <label id="drop-zone" class="drop-zone">
-        <input id="file-input" type="file" class="visually-hidden">
-        <span class="button">Choose a file</span>
-        <span class="drop-hint">or drop it here</span>
-      </label>
+      <div id="drop-zone" class="drop-zone">
+        <input id="file-input" type="file" multiple hidden>
+        <input id="folder-input" type="file" webkitdirectory hidden>
+        <div class="buttons">
+          <button id="choose-files" type="button" class="button">Choose files</button>
+          <button id="choose-folder" type="button" class="button secondary" hidden>Choose a folder</button>
+        </div>
+        <span id="drop-hint" class="drop-hint" role="status">or drop files or folders here</span>
+      </div>
       <p id="pick-problem" class="problem" role="alert" hidden></p>
     </section>
 
@@ -63,7 +67,7 @@
 
       <div class="buttons">
         <button id="again" type="button" class="button" hidden>Send again with a new link</button>
-        <button id="another" type="button" class="button secondary" hidden>Send another file</button>
+        <button id="another" type="button" class="button secondary" hidden>Choose more files</button>
         <button id="cancel" type="button" class="button secondary">Cancel</button>
       </div>
     </section>

@@ -59,10 +59,12 @@ func TestPagesAndFiles(t *testing.T) {
 		wantType    string
 		wantContent string // some text that proves it is the right file
 	}{
-		{"/", "text/html; charset=utf-8", "Choose a file"},
+		{"/", "text/html; charset=utf-8", "Choose files"},
 		{"/static/send.js", "text/javascript; charset=utf-8", "XMLHttpRequest"},
 		{"/static/qr.js", "text/javascript; charset=utf-8", "qrMatrix"},
+		{"/static/zip.js", "text/javascript; charset=utf-8", "makeZip"},
 		{"/static/receive.js", "text/javascript; charset=utf-8", "Download started"},
+		{"/static/gone.js", "text/javascript; charset=utf-8", "checkForDownload"},
 		{"/static/style.css", "text/css; charset=utf-8", "--accent"},
 		{"/static/favicon.svg", "image/svg+xml", "<svg"},
 	} {
@@ -142,22 +144,33 @@ func TestReceivePageDoesNotClaim(t *testing.T) {
 	}
 
 	// Now the link is used up.
-	if response, _ := readPage(t, url+"/r/movie"); response.StatusCode != http.StatusNotFound {
+	response, usedPage := readPage(t, url+"/r/movie")
+	if response.StatusCode != http.StatusNotFound {
 		t.Errorf("status after the download = %d, want 404", response.StatusCode)
+	}
+	if strings.Contains(usedPage, "/static/gone.js") || strings.Contains(usedPage, "Check again") {
+		t.Error("the used link offers to check for a download")
 	}
 }
 
 func TestReceivePageWithoutTransfer(t *testing.T) {
 	url := startServer(t, newRelay(nil))
 
-	// The second ID is not a valid one. It gets the same friendly page.
-	for _, id := range []string{"nobody", "not%20valid"} {
-		response, body := readPage(t, url+"/r/"+id)
+	for _, test := range []struct{ id, message string }{
+		{"nobody", "The sender may still be preparing the files."},
+		{"not%20valid", "expired or was already used"},
+	} {
+		response, body := readPage(t, url+"/r/"+test.id)
 		if response.StatusCode != http.StatusNotFound {
-			t.Errorf("%s: status = %d, want 404", id, response.StatusCode)
+			t.Errorf("%s: status = %d, want 404", test.id, response.StatusCode)
 		}
-		if !strings.Contains(body, "expired or was already used") {
-			t.Errorf("%s: the friendly text is missing", id)
+		if !strings.Contains(body, test.message) {
+			t.Errorf("%s: missing %q", test.id, test.message)
+		}
+		unknown := test.id == "nobody"
+		if strings.Contains(body, `src="/static/gone.js"`) != unknown ||
+			strings.Contains(body, `data-id="nobody"`) != unknown {
+			t.Errorf("%s: unexpected download check script or ID", test.id)
 		}
 		checkPageHeaders(t, response)
 	}

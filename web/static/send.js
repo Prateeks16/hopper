@@ -1,8 +1,7 @@
 "use strict";
 
-// The page works like this: pick a file, start the upload at once, and ask the
-// server once a second how the transfer is doing. When the server says that it is
-// waiting for a receiver, show the link.
+// The page prepares a ZIP if needed, then starts the upload and asks the
+// server once a second how the transfer is doing.
 
 const TICK = 1000; // milliseconds
 const STATUS_TIMEOUT = 5000; // milliseconds to wait for an answer about the status
@@ -23,7 +22,7 @@ const ENDINGS = {
 const UPLOAD_ERRORS = {
   400: ENDINGS.cancelled,
   408: ENDINGS.expired,
-  413: "This file is larger than Hopper allows. Choose a smaller file.",
+  413: "This download is larger than Hopper allows. Choose fewer or smaller files.",
   502: ENDINGS.failed,
   503: "Hopper is busy or restarting. Please try again in a minute.",
 };
@@ -39,11 +38,13 @@ let latest = null;
 
 // ---- Starting and ending a transfer ----
 
-function startTransfer(file) {
+function startTransfer(selection, blob = null) {
   const transfer = {
     id: newID(),
     key: newID(), // private to this tab, separate from the shared link
-    file,
+    selection,
+    blob: selection.isZip ? blob : selection.entries[0].file,
+    preparation: new AbortController(),
     state: "connecting",
     loaded: 0, // position in the download, reported by Hopper
     samples: [], // recent values of loaded, to work out the speed
@@ -60,21 +61,52 @@ function startTransfer(file) {
   latest = transfer;
 
   showTransfer(transfer);
+  keepScreenOn(transfer);
+  if (transfer.blob) {
+    beginUpload(transfer);
+  } else {
+    prepareUpload(transfer);
+  }
+}
+
+async function prepareUpload(transfer) {
+  const { selection, preparation } = transfer;
+  showState("Preparing files… 0%");
+  try {
+    const blob = await hopperZip.makeZip(selection.entries, {
+      signal: preparation.signal,
+      onProgress(read, total) {
+        const percent = Math.min(99, Math.floor(100 * read / total));
+        showState(`Preparing files… ${percent}%`);
+      },
+    });
+    if (current === transfer) {
+      transfer.blob = blob;
+      showState("Connecting");
+      beginUpload(transfer);
+    }
+  } catch (error) {
+    const message = error instanceof DOMException
+      ? "Hopper could not read the selected files. Check that they are still available and try again."
+      : error.message;
+    endTransfer(transfer, message, false);
+  }
+}
+
+function beginUpload(transfer) {
   upload(transfer);
   transfer.timer = setInterval(() => askStatus(transfer), TICK);
   askStatus(transfer);
-  keepScreenOn(transfer);
 }
 
 function upload(transfer, offset) {
-  const { file } = transfer;
-  const params = new URLSearchParams({ name: file.name });
+  const { blob, selection } = transfer;
+  const params = new URLSearchParams({ name: selection.name });
   if (offset !== undefined) {
     params.set("offset", offset);
   }
-  // Given a File, the browser reads it from disk piece by piece while it
-  // uploads. slice can point it at the remaining bytes without reading
-  // the whole file into memory.
+  // A File or ZIP Blob can be sliced at the resume offset without reading
+  // the whole download into memory.
   const xhr = new XMLHttpRequest();
   transfer.xhr = xhr;
   transfer.problem = "";
@@ -82,7 +114,7 @@ function upload(transfer, offset) {
   xhr.setRequestHeader("Hopper-Resume-Key", transfer.key);
   xhr.setRequestHeader("Hopper-Upload-Attempt", ++transfer.attempt);
   xhr.onload = xhr.onerror = () => finishUpload(transfer, xhr);
-  xhr.send(offset === undefined ? file : file.slice(offset));
+  xhr.send(offset === undefined ? blob : blob.slice(offset));
 }
 
 function finishUpload(transfer, xhr) {
@@ -130,12 +162,16 @@ function uploadError(xhr) {
 function endTransfer(transfer, message, delivered) {
   if (current === transfer) {
     stopTransfer(transfer);
+    if (delivered) {
+      latest = null;
+    }
     showEnding(message, delivered);
   }
 }
 
 function stopTransfer(transfer) {
   current = null;
+  transfer.preparation.abort();
   clearInterval(transfer.timer);
   transfer.xhr?.abort();
   transfer.wakeLock?.release();
@@ -154,7 +190,7 @@ function newID() {
 // ---- Checking progress and reconnecting ----
 
 async function askStatus(transfer) {
-  if (transfer.asking) {
+  if (!transfer.blob || transfer.asking) {
     return;
   }
   transfer.asking = true;
@@ -204,7 +240,7 @@ async function askStatus(transfer) {
   const canReplace = state === "sending" && transfer.problem;
   const nextByte = canReplace ? bytes : offset;
   if ((canReplace || waitingFor === "sender") && !transfer.xhr &&
-      Number.isSafeInteger(nextByte) && nextByte >= 0 && nextByte < transfer.file.size &&
+      Number.isSafeInteger(nextByte) && nextByte >= 0 && nextByte < transfer.blob.size &&
       performance.now() >= transfer.retryAt) {
     upload(transfer, nextByte);
   }
@@ -235,13 +271,13 @@ async function fetchStatus(id) {
 }
 
 function showProgress(transfer) {
-  const { file, loaded, samples } = transfer;
+  const { blob, loaded, samples } = transfer;
 
   // The server can measure what it wrote, and confirms completion separately.
-  const percent = Math.min(99, Math.floor((loaded / file.size) * 100) || 0);
+  const percent = Math.min(99, Math.floor((loaded / blob.size) * 100) || 0);
   byId("bar").value = percent;
   byId("amount").textContent =
-    `${percent}% (${formatSize(Math.min(loaded, file.size))} of ${formatSize(file.size)})`;
+    `${percent}% (${formatSize(Math.min(loaded, blob.size))} of ${formatSize(blob.size)})`;
 
   samples.push({ time: performance.now(), loaded });
   if (samples.length > SPEED_SAMPLES) {
@@ -285,16 +321,20 @@ function showEnding(message, delivered) {
 }
 
 function showPicker() {
+  latest = null;
   byId("file-input").value = ""; // so that the same file can be chosen again
+  byId("folder-input").value = "";
   byId("pick-problem").hidden = true;
   byId("transfer").hidden = true;
   byId("pick").hidden = false;
 }
 
 function showTransfer(transfer) {
+  const { name, size, entries, isZip } = transfer.selection;
   // textContent shows the name as plain text, even if it looks like HTML.
-  byId("file-name").textContent = transfer.file.name;
-  byId("file-size").textContent = formatSize(transfer.file.size);
+  byId("file-name").textContent = name;
+  const count = entries.length;
+  byId("file-size").textContent = `${count} ${count === 1 ? "file" : "files"} · ${formatSize(size)}`;
   byId("link").value = `${location.origin}/r/${transfer.id}`;
   byId("copy").textContent = "Copy link";
   drawShareQR(byId("link").value);
@@ -302,7 +342,7 @@ function showTransfer(transfer) {
 
   byId("pick").hidden = true;
   byId("transfer").hidden = false;
-  byId("share").hidden = true;
+  byId("share").hidden = !isZip;
   byId("progress").hidden = true;
   byId("keep-open").hidden = false;
   byId("cancel").hidden = false;
@@ -394,14 +434,75 @@ function formatSize(bytes) {
   return `${size.toFixed(1)} ${unit}`;
 }
 
-// ---- Choosing a file ----
+// ---- Choosing files ----
 
-byId("file-input").addEventListener("change", (event) => {
-  const file = event.target.files[0];
-  if (file) {
-    startTransfer(file);
+const folderInput = byId("folder-input");
+const chooseFolder = byId("choose-folder");
+chooseFolder.hidden = !("webkitdirectory" in folderInput);
+chooseFolder.addEventListener("click", () => folderInput.click());
+byId("choose-files").addEventListener("click", () => byId("file-input").click());
+
+let readingDrop = false;
+
+function checkFileCount(count) {
+  if (count > hopperZip.maxFiles) {
+    throw new Error(`Choose at most ${hopperZip.maxFiles.toLocaleString("en-US")} files per transfer.`);
   }
-});
+}
+
+function startSelection(entries, hasFolder, folderName) {
+  if (entries.length === 0) {
+    showPickProblem("Choose at least one file or a folder that contains files.");
+    return;
+  }
+  const isZip = hasFolder || entries.length > 1;
+  const name = isZip ? hopperZip.archiveName(folderName) : entries[0].file.name;
+  const size = entries.reduce((sum, { file }) => sum + file.size, 0);
+  startTransfer({ entries, isZip, name, size });
+}
+
+function pickFiles(event, hasFolder) {
+  const { files } = event.target;
+  if (files.length === 0 || readingDrop) {
+    return;
+  }
+  try {
+    checkFileCount(files.length);
+    const entries = Array.from(files, file => ({ file, path: file.webkitRelativePath || file.name }));
+    const folderName = hasFolder ? entries[0].file.webkitRelativePath.split("/")[0] : "";
+    event.target.value = "";
+    startSelection(entries, hasFolder, folderName);
+  } catch (error) {
+    event.target.value = "";
+    showPickProblem(error.message);
+  }
+}
+
+byId("file-input").addEventListener("change", event => pickFiles(event, false));
+folderInput.addEventListener("change", event => pickFiles(event, true));
+
+async function readDroppedEntry(entry, prefix, entries) {
+  const path = prefix + entry.name;
+  if (entry.isFile) {
+    checkFileCount(entries.length + 1);
+    const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+    entries.push({ file, path });
+    return;
+  }
+  if (entry.isDirectory) {
+    const reader = entry.createReader();
+    // Chromium can return only the first 100 entries in one batch.
+    for (;;) {
+      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (batch.length === 0) {
+        break;
+      }
+      for (const child of batch) {
+        await readDroppedEntry(child, path + "/", entries);
+      }
+    }
+  }
+}
 
 // The whole window accepts a drop. If only the box did, a near miss would make
 // the browser leave this page and open the file.
@@ -414,19 +515,48 @@ window.addEventListener("dragleave", (event) => {
     byId("drop-zone").classList.remove("dragging");
   }
 });
-window.addEventListener("drop", (event) => {
+window.addEventListener("drop", async (event) => {
   event.preventDefault();
   byId("drop-zone").classList.remove("dragging");
   const { files, items } = event.dataTransfer;
-  if (byId("pick").hidden || files.length === 0) {
+  if (byId("pick").hidden || readingDrop) {
     return;
   }
-  if (files.length > 1) {
-    showPickProblem("Hopper sends one file at a time. Put the files in a zip first.");
-  } else if (items[0].webkitGetAsEntry?.()?.isDirectory) {
-    showPickProblem("That is a folder. Put it in a zip first.");
-  } else {
-    startTransfer(files[0]);
+  // Access to the drop data ends when this event handler first awaits.
+  const dropped = Array.from(items).filter(item => item.kind === "file").map(item => {
+    const entry = item.webkitGetAsEntry?.();
+    return entry ? { entry } : { file: item.getAsFile() };
+  });
+  try {
+    if (!dropped.some(item => item.entry)) {
+      checkFileCount(files.length);
+      const entries = Array.from(files, file => ({ file, path: file.name }));
+      if (entries.length) {
+        startSelection(entries, false);
+      }
+      return;
+    }
+
+    readingDrop = true;
+    byId("pick-problem").hidden = true;
+    byId("drop-hint").textContent = "Reading the selection…";
+    const entries = [];
+    for (const { entry, file } of dropped) {
+      if (entry) {
+        await readDroppedEntry(entry, "", entries);
+      } else if (file) {
+        checkFileCount(entries.length + 1);
+        entries.push({ file, path: file.name });
+      }
+    }
+    const hasFolder = dropped.some(({ entry }) => entry?.isDirectory);
+    const folderName = dropped.length === 1 && hasFolder ? dropped[0].entry.name : "";
+    startSelection(entries, hasFolder, folderName);
+  } catch (error) {
+    showPickProblem(error instanceof DOMException ? "Hopper could not read the dropped files." : error.message);
+  } finally {
+    readingDrop = false;
+    byId("drop-hint").textContent = "or drop files or folders here";
   }
 });
 
@@ -472,7 +602,7 @@ byId("cancel").addEventListener("click", () => {
   showPicker();
 });
 
-byId("again").addEventListener("click", () => startTransfer(latest.file));
+byId("again").addEventListener("click", () => startTransfer(latest.selection, latest.blob));
 byId("another").addEventListener("click", showPicker);
 
 // ---- Keeping the transfer alive ----

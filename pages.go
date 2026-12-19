@@ -88,11 +88,15 @@ func handleStatic(w http.ResponseWriter, r *http.Request) {
 // give the file to the chat app. Here the file moves only when a person presses
 // the Download button, which leads to /d/{id}.
 func (rl *relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
-	// A malformed ID cannot be in the map, so it gets the same friendly page
-	// as any other unavailable link.
-	t := rl.availableDownload(r.PathValue("id"))
+	id := r.PathValue("id")
+	t, unknown := rl.availableDownload(id)
 	if t == nil {
-		renderPage(w, http.StatusNotFound, "gone.html", nil)
+		// A sender can share a ZIP link before their first PUT reaches Hopper.
+		// An unknown ID might still become available, so offer to check again.
+		if !unknown {
+			id = ""
+		}
+		renderPage(w, http.StatusNotFound, "gone.html", struct{ CheckID string }{id})
 		return
 	}
 
@@ -105,14 +109,17 @@ func (rl *relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
 	}{t.id, t.name, humanSize(t.size), t.resumable})
 }
 
-func (rl *relay) availableDownload(id string) *transfer {
+func (rl *relay) availableDownload(id string) (t *transfer, unknown bool) {
+	if !validID.MatchString(id) {
+		return nil, false
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	rec := rl.records[id]
 	if rec != nil && (rec.state == stateWaiting || (rec.pause != nil && rec.pause.waitingFor == waitingForReceiver)) {
-		return rec.transfer
+		return rec.transfer, false
 	}
-	return nil
+	return nil, rec == nil && rl.usedLinks.state(id) == ""
 }
 
 // renderPage fills in a template and sends the result.

@@ -708,3 +708,21 @@ still live
 ```
 
 **In Hopper**, `usedLinkFile.rewrite` copies the unexpired outcomes to a temporary file. It replaces the state file only after the copy is written and closed.
+
+# Step 6: Send several files or a folder
+
+The send page packs the files into one ZIP in the browser. The archive stores the original bytes without compression and keeps the paths of files inside a folder. The receiver downloads one ZIP.
+
+```text
+[local header][file bytes] ... [central directory][ZIP64 end and locator, if needed][end record]
+```
+
+- A CRC-32 is a checksum ZIP readers use to catch damaged file bytes.
+- The browser reads one slice at a time to compute each checksum before it writes the file's header.
+- A Blob joins the headers and the original file references into one byte source.
+- Slicing the Blob gives the uploader the remaining bytes after a disconnect.
+- The central directory lists the names and byte positions of the files.
+- ZIP readers interpret DOS timestamps as local time, so the browser writes them in the sender's time zone.
+- ZIP64 uses wider numbers when a size, byte position, or entry count reaches the limit of a regular ZIP field.
+
+Read `makeZip` in **`web/static/zip.js`**, then `prepareUpload` and `upload` in **`web/static/send.js`**. The Go relay handles a ZIP like any other download, so its byte count and size limit already include the entire archive. On an unknown link, **`web/static/gone.js`** checks for the transfer and reloads the current address when it finds one.
