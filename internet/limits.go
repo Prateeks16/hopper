@@ -1,15 +1,60 @@
-package main
+// Package internet holds what only a public server needs: limits on how much
+// one client may do, the client's real address behind a proxy, and a file
+// that keeps used links used across restarts. On a home network none of this
+// runs. The relay package works without it, and main plugs it in only when
+// Hopper starts with -internet.
+package internet
 
 import (
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// Limits is the relay's Guard plug-in (see relay.Options). It counts requests
+// per client in fixed windows and says who each client is.
+type Limits struct {
+	TrustProxy bool // believe X-Forwarded-For from a proxy on this computer
+
+	upload *rateLimit // new uploads per client per hour
+	page   *rateLimit // pages, files and downloads per client per minute
+	status *rateLimit // status checks per client per minute
+}
+
+// NewLimits makes the limits a public Hopper uses.
+func NewLimits(trustProxy bool) *Limits {
+	return &Limits{
+		TrustProxy: trustProxy,
+		upload:     newRateLimit(60, time.Hour),
+		page:       newRateLimit(120, time.Minute),
+		// Each sender checks its status once a second, so status gets its
+		// own, bigger allowance.
+		status: newRateLimit(600, time.Minute),
+	}
+}
+
+// ClientKey says which client a request comes from: its IPv4 address, or the
+// /64 prefix of its IPv6 address.
+func (l *Limits) ClientKey(r *http.Request) netip.Addr {
+	return clientKey(clientIP(r, l.TrustProxy))
+}
+
+// Allow counts one request of a kind and returns how long the client must
+// wait, or zero to let it through.
+func (l *Limits) Allow(kind string, r *http.Request) time.Duration {
+	limit := l.page
+	switch kind {
+	case "upload":
+		limit = l.upload
+	case "status":
+		limit = l.status
+	}
+	return limit.retryAfter(clientIP(r, l.TrustProxy))
+}
 
 // A fixed window gives each client a fresh allowance at the start of the next
 // minute (pages or status) or hour (uploads). We discard the counters when
@@ -68,30 +113,6 @@ func clientKey(ip netip.Addr) netip.Addr {
 		return netip.PrefixFrom(ip, 64).Masked().Addr()
 	}
 	return ip
-}
-
-func (l *rateLimit) wrap(trustProxy bool, next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if l.allow(w, r, trustProxy) {
-			next(w, r)
-		}
-	}
-}
-
-func (l *rateLimit) allow(w http.ResponseWriter, r *http.Request, trustProxy bool) bool {
-	retry := l.retryAfter(clientIP(r, trustProxy))
-	if retry == 0 {
-		return true
-	}
-	seconds := (retry + time.Second - 1) / time.Second // round up
-	w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Method == http.MethodPut {
-		refuseUpload(w, "too many requests", http.StatusTooManyRequests)
-	} else {
-		http.Error(w, "too many requests", http.StatusTooManyRequests)
-	}
-	return false
 }
 
 func clientIP(r *http.Request, trustProxy bool) netip.Addr {

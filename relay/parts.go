@@ -1,4 +1,8 @@
-package main
+package relay
+
+// Only the internet mode uses this file. Encrypted files are sent in parts of
+// about 16 MiB, because a browser can encrypt only what it holds in memory. On
+// a home network files are sent whole and unencrypted, and nothing here runs.
 
 import (
 	"net/http"
@@ -49,7 +53,7 @@ func uploadMetadata(header http.Header) (string, bool) {
 	return values[0], len(values) == 1 && len(values[0]) > 0 && len(values[0]) <= maxMetaSize
 }
 
-func (rl *relay) handlePart(w http.ResponseWriter, r *http.Request) {
+func (rl *Relay) handlePart(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	span, validSpan := partSpan(r.Header, r.ContentLength)
 	keyHash, validKey := hashResumeKey(r.Header.Get(resumeKeyHeader))
@@ -77,7 +81,7 @@ func (rl *relay) handlePart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !rl.uploadLimit.allow(w, r, rl.trustProxy) {
+	if !rl.allow("upload", w, r) {
 		return
 	}
 	if code != 0 {

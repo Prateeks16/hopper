@@ -1,4 +1,10 @@
-package main
+// Package relay is Hopper's core. It connects a sender's upload to a
+// receiver's download, streams the bytes from one to the other without saving
+// them, and lets either side pick up again after a dropped connection. It works
+// on its own on a home network. A public server adds limits and used-link
+// storage through the plug-in points in options.go, without this package
+// knowing where they come from.
+package relay
 
 import (
 	"crypto/sha256"
@@ -17,9 +23,8 @@ import (
 )
 
 const (
-	defaultIdle              = 2 * time.Minute
-	defaultMaxTransfers      = 20
-	defaultMaxTransfersPerIP = 5
+	defaultIdle         = 2 * time.Minute
+	defaultMaxTransfers = 20
 
 	// maxWait is how long a sender may wait for a receiver to show up.
 	maxWait = 10 * time.Minute
@@ -61,6 +66,7 @@ const (
 	badID            = "ID must be 1 to 64 letters, digits, - or _"
 	needHTTP11       = "HTTP/1.1 or newer is required"
 	tooManyTransfers = "too many transfers from this IP"
+	refusedID        = "this ID is in use or was used before, choose a new one"
 )
 
 // GET /status/{id} reports these states. See resume.go for the transitions.
@@ -98,7 +104,7 @@ type transfer struct {
 	id     string
 	name   string     // file name offered to the receiver, already made safe
 	size   int64      // in bytes, or -1 if the sender did not say
-	client netip.Addr // sender's IPv4 address or IPv6 /64, used to return the slot
+	client netip.Addr // which client sent it (see Guard), used to return the slot
 
 	started   time.Time
 	first     *uploadAttempt // read and cleared under the relay lock
@@ -132,8 +138,10 @@ type record struct {
 	attempt  int64 // highest upload attempt number accepted from the sender
 }
 
-// relay introduces senders to receivers.
-type relay struct {
+// Relay introduces senders to receivers. Its name starts with a capital letter,
+// so main and the internet package can use it; lower-case names stay inside
+// this package.
+type Relay struct {
 	// net/http gives every connection its own goroutine (a lightweight thread
 	// managed by Go). Requests on one connection are handled one after another,
 	// but different connections are handled at the same time, so many handlers
@@ -144,20 +152,22 @@ type relay struct {
 	// The habit is to put the mutex directly above what it protects.
 	mu             sync.Mutex
 	records        map[string]*record // by ID
-	usedLinks      *usedLinkFile      // by ID hash, when a state file is set
 	active         int                // transfers waiting, sending, or paused
 	activeByClient map[netip.Addr]int
+	closing        bool // set by Stop: the server is shutting down
 
 	stopping <-chan struct{} // closed when the server begins to shut down
 
-	idle              time.Duration
-	maxTransfers      int
-	maxTransfersPerIP int
-	maxFileSize       int64
-	trustProxy        bool
-	uploadLimit       *rateLimit
-	pageLimit         *rateLimit
-	statusLimit       *rateLimit
+	idle         time.Duration
+	maxTransfers int
+	maxFileSize  int64
+	encrypt      bool
+	linkBase     string
+
+	// Set only for a public server; see Options.
+	guard        Guard
+	maxPerClient int
+	outcomes     Outcomes
 
 	// Copies of the constants above. They are fields so that tests can use
 	// much shorter times.
@@ -168,41 +178,39 @@ type relay struct {
 	maxPauses      int
 }
 
-func newRelay(stopping <-chan struct{}) *relay {
-	return &relay{
-		records:           make(map[string]*record),
-		activeByClient:    make(map[netip.Addr]int),
-		stopping:          stopping,
-		idle:              defaultIdle,
-		maxTransfers:      defaultMaxTransfers,
-		maxTransfersPerIP: defaultMaxTransfersPerIP,
-		uploadLimit:       newRateLimit(60, time.Hour),
-		pageLimit:         newRateLimit(120, time.Minute),
-		statusLimit:       newRateLimit(600, time.Minute),
-		maxWait:           maxWait,
-		heartbeatEvery:    heartbeatEvery,
-		keepOutcome:       keepOutcome,
-		resumeWait:        defaultResumeWait,
-		maxPauses:         maxResumePauses,
+// newRelay makes a relay with the defaults. New in options.go adjusts it;
+// the tests use it directly and then change the fields they need.
+func newRelay(stopping <-chan struct{}) *Relay {
+	return &Relay{
+		records:        make(map[string]*record),
+		activeByClient: make(map[netip.Addr]int),
+		stopping:       stopping,
+		idle:           defaultIdle,
+		maxTransfers:   defaultMaxTransfers,
+		maxWait:        maxWait,
+		heartbeatEvery: heartbeatEvery,
+		keepOutcome:    keepOutcome,
+		resumeWait:     defaultResumeWait,
+		maxPauses:      maxResumePauses,
 	}
 }
 
 // add checks the ID and both slot limits under the same lock. Requests
 // arriving together cannot claim more slots than either limit allows.
-func (rl *relay) add(t *transfer, attempt int64) int {
+func (rl *Relay) add(t *transfer, attempt int64) int {
 	rl.mu.Lock()
 	defer rl.mu.Unlock() // defer runs this when the function returns, on any path
 
-	if rl.records[t.id] != nil || rl.usedLinks.state(t.id) != "" {
+	if rl.records[t.id] != nil || rl.usedState(t.id) != "" {
 		return http.StatusConflict
 	}
-	if rl.usedLinks != nil && rl.usedLinks.closed {
+	if rl.closing {
 		return http.StatusServiceUnavailable
 	}
 	if rl.maxFileSize > 0 && t.size > rl.maxFileSize {
 		return http.StatusRequestEntityTooLarge
 	}
-	if rl.activeByClient[t.client] >= rl.maxTransfersPerIP {
+	if rl.maxPerClient > 0 && rl.activeByClient[t.client] >= rl.maxPerClient {
 		return http.StatusTooManyRequests
 	}
 	if rl.active >= rl.maxTransfers {
@@ -216,7 +224,7 @@ func (rl *relay) add(t *transfer, attempt int64) int {
 
 // giveUp ends a transfer that is still waiting. It reports false, and changes
 // nothing, if a receiver has just taken it.
-func (rl *relay) giveUp(id string, reason error) bool {
+func (rl *Relay) giveUp(id string, reason error) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -229,7 +237,7 @@ func (rl *relay) giveUp(id string, reason error) bool {
 
 // end writes down how a transfer ended, and keeps that note for a while. The
 // caller must hold the lock.
-func (rl *relay) end(id string, err error) {
+func (rl *Relay) end(id string, err error) {
 	rec := rl.records[id]
 	t := rec.transfer
 	rec.releasePause(err)
@@ -243,10 +251,8 @@ func (rl *relay) end(id string, err error) {
 		logEnd(t, rec.bytes, t.started, err)
 	}
 	state := finalState(err)
-	if rl.usedLinks != nil {
-		delete(rl.records, id)
-		rl.saveUsedLink(id, state)
-		return
+	if rl.outcomes != nil && !rl.closing {
+		rl.outcomes.Save(id, state) // so the link stays used after a restart
 	}
 
 	rl.records[id] = &record{state: state}
@@ -262,24 +268,24 @@ func (rl *relay) end(id string, err error) {
 // peek looks an ID up and changes nothing, so it can be called any number of
 // times. state is empty if the ID is unknown. t is nil if there is no transfer,
 // or if it has ended.
-func (rl *relay) peek(id string) (t *transfer, state string) {
+func (rl *Relay) peek(id string) (t *transfer, state string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	rec := rl.records[id]
 	if rec == nil {
-		return nil, rl.usedLinks.state(id)
+		return nil, rl.usedState(id)
 	}
 	return rec.transfer, rec.state
 }
 
 // handleSend serves PUT /send/{id}. The request body is the file.
-func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
+func (rl *Relay) handleSend(w http.ResponseWriter, r *http.Request) {
 	if len(r.Header.Values("Content-Range")) != 0 {
 		rl.handlePart(w, r)
 		return
 	}
-	if !rl.uploadLimit.allow(w, r, rl.trustProxy) {
+	if !rl.allow("upload", w, r) {
 		return
 	}
 	// HTTP/1.0 has no "102" replies, which waitForReceiver depends on. It is
@@ -318,7 +324,7 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if key != "" && !validKey {
 		if _, state := rl.peek(id); state != "" {
-			refuseUpload(w, "this ID is in use or was used before, choose a new one", http.StatusConflict)
+			refuseUpload(w, refusedID, http.StatusConflict)
 		} else {
 			refuseUpload(w, "invalid resume key", http.StatusBadRequest)
 		}
@@ -328,7 +334,7 @@ func (rl *relay) handleSend(w http.ResponseWriter, r *http.Request) {
 	rl.startUpload(w, r, id, keyHash, validKey, number, uploadSpan{length: r.ContentLength})
 }
 
-func (rl *relay) startUpload(w http.ResponseWriter, r *http.Request, id string, keyHash [sha256.Size]byte, validKey bool, number int64, span uploadSpan) {
+func (rl *Relay) startUpload(w http.ResponseWriter, r *http.Request, id string, keyHash [sha256.Size]byte, validKey bool, number int64, span uploadSpan) {
 	size := span.length
 	if span.isPart() {
 		size = span.total
@@ -347,7 +353,7 @@ func (rl *relay) startUpload(w http.ResponseWriter, r *http.Request, id string, 
 		id:        id,
 		name:      name,
 		size:      size,
-		client:    clientKey(clientIP(r, rl.trustProxy)),
+		client:    rl.clientKey(r),
 		started:   time.Now(),
 		first:     attempt,
 		resumable: validKey && size > 0,
@@ -361,7 +367,7 @@ func (rl *relay) startUpload(w http.ResponseWriter, r *http.Request, id string, 
 	}
 	switch rl.add(t, number) {
 	case http.StatusConflict:
-		refuseUpload(w, "this ID is in use or was used before, choose a new one", http.StatusConflict)
+		refuseUpload(w, refusedID, http.StatusConflict)
 		return
 	case http.StatusRequestEntityTooLarge:
 		refuseUpload(w, errFileTooLarge.Error(), http.StatusRequestEntityTooLarge)
@@ -389,7 +395,7 @@ func (rl *relay) startUpload(w http.ResponseWriter, r *http.Request, id string, 
 
 // waitForReceiver blocks until a receiver claims t, and then returns nil. It
 // returns an error if there is a reason to stop waiting first.
-func (rl *relay) waitForReceiver(w http.ResponseWriter, r *http.Request, t *transfer) error {
+func (rl *Relay) waitForReceiver(w http.ResponseWriter, r *http.Request, t *transfer) error {
 	timeout := time.After(rl.maxWait)
 	heartbeat := time.NewTicker(rl.heartbeatEvery)
 	defer heartbeat.Stop()
@@ -466,7 +472,7 @@ func refuseUpload(w http.ResponseWriter, message string, status int) {
 }
 
 // handleReceive serves GET /d/{id}. The response body is the file.
-func (rl *relay) handleReceive(w http.ResponseWriter, r *http.Request) {
+func (rl *Relay) handleReceive(w http.ResponseWriter, r *http.Request) {
 	// A 404 turns into a file as soon as a sender arrives, and back into a 404
 	// once the file has been taken. So no browser or proxy may keep a copy of
 	// any reply, good or bad, to answer a later request with.

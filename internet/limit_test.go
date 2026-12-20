@@ -1,4 +1,4 @@
-package main
+package internet
 
 import (
 	"bytes"
@@ -10,7 +10,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"hopper/relay"
 )
+
+// limitedHandler is a relay with these limits plugged in, as main builds it
+// for -internet.
+func limitedHandler(l *Limits) http.Handler {
+	return relay.New(relay.Options{Guard: l, MaxPerClient: 5}, nil).Handler()
+}
 
 func TestRateLimitRecoversAndDropsOldIPs(t *testing.T) {
 	now := time.Unix(0, 0)
@@ -77,7 +85,7 @@ func TestRateLimitBoundsMemoryWithinWindow(t *testing.T) {
 }
 
 func TestIPv6PrefixRateLimit(t *testing.T) {
-	limit := newRelay(nil).uploadLimit
+	limit := NewLimits(false).upload
 	limit.now = func() time.Time { return time.Unix(0, 0) }
 	refused := 0
 	for i := range maxRateIPs {
@@ -98,15 +106,15 @@ func TestIPv6PrefixRateLimit(t *testing.T) {
 }
 
 func TestRequestLimitsAndHealth(t *testing.T) {
-	rl := newRelay(nil)
+	l := NewLimits(false)
 	now := time.Unix(0, 0)
-	rl.pageLimit = newRateLimit(2, time.Minute)
-	rl.statusLimit = newRateLimit(1, time.Minute)
-	rl.uploadLimit = newRateLimit(1, time.Hour)
-	rl.pageLimit.now = func() time.Time { return now }
-	rl.uploadLimit.now = rl.pageLimit.now
-	rl.statusLimit.now = rl.pageLimit.now
-	handler := routes(rl)
+	l.page = newRateLimit(2, time.Minute)
+	l.status = newRateLimit(1, time.Minute)
+	l.upload = newRateLimit(1, time.Hour)
+	l.page.now = func() time.Time { return now }
+	l.upload.now = l.page.now
+	l.status.now = l.page.now
+	handler := limitedHandler(l)
 
 	check := func(method, path string, code int, retry string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -139,10 +147,10 @@ func TestRequestLimitsAndHealth(t *testing.T) {
 }
 
 func TestTenMinutesOfStatusPolling(t *testing.T) {
-	rl := newRelay(nil)
+	l := NewLimits(false)
 	now := time.Unix(0, 0)
-	rl.statusLimit.now = func() time.Time { return now }
-	h := routes(rl)
+	l.status.now = func() time.Time { return now }
+	h := limitedHandler(l)
 	for range 10 * 60 {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", "/status/example", nil))
@@ -154,17 +162,11 @@ func TestTenMinutesOfStatusPolling(t *testing.T) {
 }
 
 func TestSharedIPPolling(t *testing.T) {
-	rl := newRelay(nil)
+	l := NewLimits(false)
 	now := time.Unix(0, 0)
-	rl.pageLimit.now = func() time.Time { return now }
-	rl.statusLimit.now = rl.pageLimit.now
-	handler := routes(rl)
-	for tab := range 3 {
-		id := fmt.Sprintf("tab%d", tab)
-		if code := rl.add(&transfer{id: id, name: "clip.mp4"}, 0); code != http.StatusOK {
-			t.Fatalf("add %s: status = %d, want 200", id, code)
-		}
-	}
+	l.page.now = func() time.Time { return now }
+	l.status.now = l.page.now
+	handler := limitedHandler(l)
 	got429 := 0
 	for range 60 {
 		for tab := range 3 {
@@ -173,9 +175,9 @@ func TestSharedIPPolling(t *testing.T) {
 			switch w.Code {
 			case http.StatusTooManyRequests:
 				got429++
-			case http.StatusOK:
+			case http.StatusNotFound: // these IDs are unknown, which is fine here
 			default:
-				t.Fatalf("status request returned %d, want 200", w.Code)
+				t.Fatalf("status request returned %d, want 404", w.Code)
 			}
 		}
 		now = now.Add(time.Second)
@@ -185,7 +187,7 @@ func TestSharedIPPolling(t *testing.T) {
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest("GET", "/r/tab0", nil))
 	t.Logf("3 tabs polling for one minute: %d status replies were 429; a receive page from the same IP then got %d", got429, w.Code)
-	if got429 != 0 || w.Code != http.StatusOK {
+	if got429 != 0 || w.Code == http.StatusTooManyRequests {
 		t.Error("status polling interfered with the receive page")
 	}
 }
@@ -217,11 +219,10 @@ func TestClientIP(t *testing.T) {
 func TestRateLimitUsesProxyIPWhenEnabled(t *testing.T) {
 	for _, trust := range []bool{false, true} {
 		t.Run(fmt.Sprintf("trust=%v", trust), func(t *testing.T) {
-			rl := newRelay(nil)
-			rl.trustProxy = trust
-			rl.pageLimit = newRateLimit(1, time.Minute)
-			rl.pageLimit.now = func() time.Time { return time.Unix(0, 0) }
-			h := routes(rl)
+			l := NewLimits(trust)
+			l.page = newRateLimit(1, time.Minute)
+			l.page.now = func() time.Time { return time.Unix(0, 0) }
+			h := limitedHandler(l)
 			for i, forwarded := range []string{"192.0.2.1, 192.0.2.2", "192.0.2.3, 192.0.2.4", "192.0.2.5, 192.0.2.2"} {
 				r := httptest.NewRequest("GET", "/", nil)
 				r.RemoteAddr = "127.0.0.1:9000"

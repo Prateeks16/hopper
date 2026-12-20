@@ -1,4 +1,4 @@
-package main
+package internet
 
 import (
 	"bufio"
@@ -11,25 +11,40 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"hopper/relay"
 )
 
-const compactAfter = 10_000
+const (
+	// keepUsed is how long a used link stays refused. It matches the hour the
+	// relay keeps outcomes in memory.
+	keepUsed = time.Hour
+
+	compactAfter = 10_000
+)
 
 type usedLink struct {
 	state   string
 	expires time.Time
 }
 
-// The relay's lock covers both the map and the file so an append cannot race
-// a rewrite. The file belongs to one Hopper process.
-type usedLinkFile struct {
+// UsedLinks remembers which link IDs were used, in a file, so that a restart
+// does not reopen them. It is the relay's Outcomes plug-in (see relay.Options):
+// the relay calls Save when a transfer ends and Lookup for an ID it does not
+// know. The file holds a hash of each ID, never the ID itself, so it cannot be
+// used to open a link.
+type UsedLinks struct {
+	// The mutex covers both the map and the file, so that an append cannot
+	// race a rewrite. The file belongs to one Hopper process.
+	mu        sync.Mutex
 	path      string
+	keep      time.Duration
 	entries   map[[sha256.Size]byte]usedLink
 	lines     int
 	compactAt int
 	dirty     bool // an append failed, so the next write should save the whole map
-	closed    bool // shutdown has written its final entries
 }
 
 // Hash the ID so the file never contains a working link.
@@ -37,48 +52,77 @@ func linkHash(id string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(id))
 }
 
-func (f *usedLinkFile) state(id string) string {
-	if f == nil {
-		return ""
-	}
-	return f.entries[linkHash(id)].state
-}
-
-// loadUsedLinks runs before any requests can arrive. Open with append access
-// up front so a bad state path fails at startup.
-func (rl *relay) loadUsedLinks(path string) error {
-	if path == "" {
-		return nil
-	}
+// OpenUsedLinks reads the file at path, keeps the lines that have not expired
+// and writes them back. It opens the file for appending first, so a wrong path
+// fails loudly at startup instead of at the first finished transfer.
+func OpenUsedLinks(path string) (*UsedLinks, error) {
 	info, err := os.Lstat(path)
 	if err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("state file %q must be a regular file", path)
+		return nil, fmt.Errorf("state file %q must be a regular file", path)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return nil, err
 	}
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0600)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	store := &usedLinkFile{path: path, entries: make(map[[sha256.Size]byte]usedLink)}
-	if err := errors.Join(store.read(file), file.Close()); err != nil {
-		return fmt.Errorf("read state file %q: %w", path, err)
+	f := &UsedLinks{path: path, keep: keepUsed, entries: make(map[[sha256.Size]byte]usedLink)}
+	if err := errors.Join(f.read(file), file.Close()); err != nil {
+		return nil, fmt.Errorf("read state file %q: %w", path, err)
 	}
-	if err := store.rewrite(); err != nil {
-		return fmt.Errorf("rewrite state file %q: %w", path, err)
+	if err := f.rewrite(); err != nil {
+		return nil, fmt.Errorf("rewrite state file %q: %w", path, err)
 	}
-
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	rl.usedLinks = store
-	for hash, entry := range store.entries {
-		rl.forgetUsedLink(hash, entry)
+	for hash, entry := range f.entries {
+		f.forget(hash, entry)
 	}
-	return nil
+	return f, nil
 }
 
-func (f *usedLinkFile) read(file io.Reader) error {
+// Lookup returns the saved final state of an ID, or "" if there is none.
+func (f *UsedLinks) Lookup(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.entries[linkHash(id)].state
+}
+
+// Save records that a transfer ended. The outcome stays in memory even if the
+// disk write fails, and a later rewrite can recover it.
+func (f *UsedLinks) Save(id, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	hash := linkHash(id)
+	entry := usedLink{state, time.Now().Add(f.keep)}
+	f.entries[hash] = entry
+	f.forget(hash, entry)
+	if !f.dirty {
+		if err := f.append(hash, entry); err != nil {
+			log.Printf("used links: append to %q: %v", f.path, err)
+			f.dirty = true
+			return
+		}
+		f.lines++
+	}
+	if f.dirty || f.lines >= f.compactAt {
+		if err := f.rewrite(); err != nil {
+			log.Printf("used links: rewrite %q: %v", f.path, err)
+		}
+	}
+}
+
+// forget sets an alarm that drops an entry when it expires.
+func (f *UsedLinks) forget(hash [sha256.Size]byte, entry usedLink) {
+	time.AfterFunc(time.Until(entry.expires), func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.entries[hash] == entry {
+			delete(f.entries, hash)
+		}
+	})
+}
+
+func (f *UsedLinks) read(file io.Reader) error {
 	reader := bufio.NewReader(file)
 	now := time.Now()
 	for line := 1; ; line++ {
@@ -117,12 +161,11 @@ func parseUsedLink(line string) (hash [sha256.Size]byte, entry usedLink, valid b
 	if _, err := hex.Decode(hash[:], []byte(parts[0])); err != nil {
 		return hash, entry, false
 	}
-	switch parts[1] {
-	case stateDelivered, stateFailed, stateCancelled, stateExpired, stateStopped:
-		expires, err := time.Parse(time.RFC3339Nano, parts[2])
-		return hash, usedLink{parts[1], expires}, err == nil
+	if !relay.IsFinalState(parts[1]) {
+		return hash, entry, false
 	}
-	return hash, entry, false
+	expires, err := time.Parse(time.RFC3339Nano, parts[2])
+	return hash, usedLink{parts[1], expires}, err == nil
 }
 
 func writeUsedLink(w io.Writer, hash [sha256.Size]byte, entry usedLink) error {
@@ -130,7 +173,7 @@ func writeUsedLink(w io.Writer, hash [sha256.Size]byte, entry usedLink) error {
 	return err
 }
 
-func (f *usedLinkFile) append(hash [sha256.Size]byte, entry usedLink) error {
+func (f *UsedLinks) append(hash [sha256.Size]byte, entry usedLink) error {
 	// Appending adds one line at the end without rewriting older outcomes.
 	file, err := os.OpenFile(f.path, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -139,7 +182,7 @@ func (f *usedLinkFile) append(hash [sha256.Size]byte, entry usedLink) error {
 	return errors.Join(writeUsedLink(file, hash, entry), file.Close())
 }
 
-func (f *usedLinkFile) rewrite() error {
+func (f *UsedLinks) rewrite() error {
 	// Write beside the existing file so we can rename the completed copy
 	// into place. A stop halfway through the write leaves the old file intact.
 	temp, err := os.CreateTemp(filepath.Dir(f.path), ".hopper-used-*")
@@ -161,7 +204,7 @@ func (f *usedLinkFile) rewrite() error {
 	return nil
 }
 
-func (f *usedLinkFile) writeLive(file *os.File) (int, error) {
+func (f *UsedLinks) writeLive(file *os.File) (int, error) {
 	writer := bufio.NewWriter(file)
 	lines := 0
 	now := time.Now()
@@ -177,54 +220,4 @@ func (f *usedLinkFile) writeLive(file *os.File) (int, error) {
 		return lines, err
 	}
 	return lines, file.Sync()
-}
-
-// saveUsedLink runs with the relay lock held. The outcome stays in memory
-// even if the disk write fails, and a later rewrite can recover it.
-func (rl *relay) saveUsedLink(id, state string) {
-	f := rl.usedLinks
-	if f.closed {
-		return
-	}
-	hash := linkHash(id)
-	entry := usedLink{state, time.Now().Add(rl.keepOutcome)}
-	f.entries[hash] = entry
-	rl.forgetUsedLink(hash, entry)
-	if !f.dirty {
-		if err := f.append(hash, entry); err != nil {
-			log.Printf("used links: append to %q: %v", f.path, err)
-			f.dirty = true
-			return
-		}
-		f.lines++
-	}
-	if f.dirty || f.lines >= f.compactAt {
-		if err := f.rewrite(); err != nil {
-			log.Printf("used links: rewrite %q: %v", f.path, err)
-		}
-	}
-}
-
-func (rl *relay) forgetUsedLink(hash [sha256.Size]byte, entry usedLink) {
-	time.AfterFunc(time.Until(entry.expires), func() {
-		rl.mu.Lock()
-		defer rl.mu.Unlock()
-		if rl.usedLinks.entries[hash] == entry {
-			delete(rl.usedLinks.entries, hash)
-		}
-	})
-}
-
-func (rl *relay) saveStoppedTransfers() {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	if rl.usedLinks == nil {
-		return
-	}
-	// A paused transfer can have no HTTP requests for Shutdown to wait for.
-	// Save those and any transfers that ran out of shutdown grace.
-	for id := range rl.records {
-		rl.saveUsedLink(id, stateStopped)
-	}
-	rl.usedLinks.closed = true
 }

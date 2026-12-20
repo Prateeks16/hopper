@@ -1,4 +1,4 @@
-package main
+package relay
 
 import (
 	"fmt"
@@ -115,7 +115,8 @@ func TestTransferCapPerIP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rl := newRelay(nil)
-			rl.trustProxy = true
+			rl.guard = &testGuard{uploads: -1}
+			rl.maxPerClient = 5
 			url := startServer(t, rl)
 			start := func(id, ip string) *rawClient {
 				t.Helper()

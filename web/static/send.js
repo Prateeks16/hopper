@@ -2,6 +2,17 @@
 
 // The page prepares a ZIP if needed, then starts the upload and asks the
 // server once a second how the transfer is doing.
+//
+// There are two ways to upload, chosen by the server (see Options in
+// relay/options.go):
+//   - On a home network the file goes up as it is, in one request
+//     (uploadWhole). Everybody on the Wi-Fi is trusted.
+//   - On a public server the browser encrypts the file first and sends it in
+//     parts (uploadEncrypted), so the server never sees what is inside.
+
+// The server writes these two settings into the page, on the <body> tag.
+const ENCRYPT = document.body.dataset.encrypt === "true";
+const LINK_BASE = document.body.dataset.linkBase || "";
 
 const TICK = 1000; // milliseconds
 const STATUS_TIMEOUT = 5000; // milliseconds to wait for an answer about the status
@@ -40,14 +51,14 @@ let latest = null;
 // ---- Starting and ending a transfer ----
 
 function startTransfer(selection, blob = null) {
-  if (!globalThis.crypto?.subtle) {
+  if (ENCRYPT && !globalThis.crypto?.subtle) {
     showPickProblem("Sending encrypted files needs HTTPS or localhost and a browser with Web Crypto.");
     return;
   }
   const transfer = {
     id: hopperCrypt.randomToken(),
     resumeKey: hopperCrypt.randomToken(), // for the server to recognize this sender
-    linkKey: hopperCrypt.randomToken(), // shared only with the receiver
+    linkKey: ENCRYPT ? hopperCrypt.randomToken() : "", // shared only with the receiver
     selection,
     blob: selection.isZip ? blob : selection.entries[0].file,
     preparation: new AbortController(),
@@ -60,6 +71,7 @@ function startTransfer(selection, blob = null) {
     preparingPart: false,
     nextPart: null,
     uploadPosition: 0,
+    ready: false, // true once the upload has started
     problem: "",
     attempt: 0, // increased for each new PUT, including retries
     retryDelay: TICK,
@@ -104,6 +116,13 @@ async function prepareUpload(transfer) {
 }
 
 async function beginUpload(transfer) {
+  if (!ENCRYPT) {
+    transfer.size = transfer.blob.size;
+    transfer.ready = true;
+    uploadWhole(transfer);
+    transfer.timer = setInterval(() => askStatus(transfer), TICK);
+    return;
+  }
   try {
     const keys = await hopperCrypt.deriveKeys(transfer.linkKey);
     const { blob, selection } = transfer;
@@ -117,12 +136,36 @@ async function beginUpload(transfer) {
     if (current !== transfer) {
       return;
     }
-    upload(transfer, 0);
+    transfer.ready = true;
+    uploadEncrypted(transfer, 0);
     transfer.timer = setInterval(() => askStatus(transfer), TICK);
   } catch (error) {
     endTransfer(transfer, error.message, false);
   }
 }
+
+// uploadWhole sends the file unencrypted in one request. To resume, it sends
+// the rest of the file from offset, the first byte Hopper has not received.
+function uploadWhole(transfer, offset) {
+  const { blob, selection } = transfer;
+  const params = new URLSearchParams({ name: selection.name });
+  if (offset !== undefined) {
+    params.set("offset", offset);
+  }
+  const xhr = new XMLHttpRequest();
+  transfer.xhr = xhr;
+  transfer.problem = "";
+  transfer.uploadPosition = offset ?? 0;
+  xhr.open("PUT", `/send/${transfer.id}?${params}`);
+  xhr.setRequestHeader("Hopper-Resume-Key", transfer.resumeKey);
+  xhr.setRequestHeader("Hopper-Upload-Attempt", ++transfer.attempt);
+  xhr.onload = xhr.onerror = () => finishUpload(transfer, xhr, transfer.size);
+  // A File or ZIP Blob can be sliced at the resume offset without reading
+  // the whole file into memory.
+  xhr.send(offset === undefined ? blob : blob.slice(offset));
+}
+
+// ---- The encrypted upload, for a public server ----
 
 function preparePart(transfer, start) {
   const end = Math.min(start + PART_SIZE - start % PART_SIZE, transfer.size);
@@ -156,7 +199,7 @@ async function takePart(transfer, start) {
   return { end: part.end, bytes };
 }
 
-async function upload(transfer, start) {
+async function uploadEncrypted(transfer, start) {
   transfer.preparingPart = true;
   try {
     const part = await takePart(transfer, start);
@@ -204,7 +247,7 @@ function finishUpload(transfer, xhr, end) {
     if (end === transfer.size) {
       endTransfer(transfer, ENDINGS.delivered, true);
     } else {
-      upload(transfer, end);
+      uploadEncrypted(transfer, end);
     }
     return;
   }
@@ -263,7 +306,7 @@ function stopTransfer(transfer) {
 // ---- Checking progress and reconnecting ----
 
 async function askStatus(transfer) {
-  if (!transfer.meta || transfer.asking) {
+  if (!transfer.ready || transfer.asking) {
     return;
   }
   transfer.asking = true;
@@ -315,7 +358,11 @@ async function askStatus(transfer) {
   if ((canReplace || waitingFor === "sender") && !transfer.xhr && !transfer.preparingPart &&
       Number.isSafeInteger(nextByte) && nextByte >= 0 && nextByte < transfer.size &&
       performance.now() >= transfer.retryAt) {
-    upload(transfer, nextByte);
+    if (ENCRYPT) {
+      uploadEncrypted(transfer, nextByte);
+    } else {
+      uploadWhole(transfer, nextByte);
+    }
   }
 }
 
@@ -346,9 +393,13 @@ async function fetchStatus(id) {
 function renderProgress(transfer) {
   const { blob, loaded, size, uploadPosition, state } = transfer;
   const wire = state === "sending" ? Math.max(loaded, uploadPosition) : loaded;
+  if (size === 0) {
+    return;
+  }
   const fullRecords = Math.floor(wire / hopperCrypt.wireRecordSize);
   const partialRecord = Math.min(hopperCrypt.recordSize, wire % hopperCrypt.wireRecordSize);
-  const sent = Math.min(blob.size, fullRecords * hopperCrypt.recordSize + partialRecord);
+  // Encrypted records are 16 bytes longer than the file's own bytes.
+  const sent = ENCRYPT ? Math.min(blob.size, fullRecords * hopperCrypt.recordSize + partialRecord) : Math.min(blob.size, wire);
   const percent = Math.min(99, Math.floor(wire / size * 100));
   byId("bar").value = percent;
   byId("amount").textContent = `${percent}% (${formatSize(sent)} of ${formatSize(blob.size)})`;
@@ -407,6 +458,14 @@ function showPicker() {
   byId("pick").hidden = false;
 }
 
+// shareOrigin is the start of the link to share. A laptop often opens Hopper
+// as http://localhost:8080, which on a phone would mean the phone itself. The
+// server then gives the laptop's Wi-Fi address instead (LINK_BASE).
+function shareOrigin() {
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  return local && LINK_BASE ? LINK_BASE : location.origin;
+}
+
 function showTransfer(transfer) {
   const { name, size, entries, isZip } = transfer.selection;
   // textContent shows the name as plain text, even if it looks like HTML.
@@ -415,7 +474,9 @@ function showTransfer(transfer) {
   byId("file-size").textContent = `${count} ${count === 1 ? "file" : "files"} · ${formatSize(size)}`;
   // Browsers keep the part after # in the address bar and never send it in
   // an HTTP request. Only people who get the full link can open the file.
-  byId("link").value = `${location.origin}/r/${transfer.id}#${transfer.linkKey}`;
+  byId("link").value = ENCRYPT
+    ? `${shareOrigin()}/r/${transfer.id}#${transfer.linkKey}`
+    : `${shareOrigin()}/r/${transfer.id}`;
   byId("copy").textContent = "Copy link";
   drawShareQR(byId("link").value);
   showState("Connecting");

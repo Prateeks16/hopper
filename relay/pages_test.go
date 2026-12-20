@@ -1,4 +1,4 @@
-package main
+package relay
 
 import (
 	"context"
@@ -88,7 +88,7 @@ func TestPagesAndFiles(t *testing.T) {
 // The service worker may only take /dl/ addresses, so it can never answer
 // for the pages, the status or the encrypted bytes themselves.
 func TestServiceWorkerScope(t *testing.T) {
-	url := startServer(t, newRelay(nil))
+	url := startServer(t, func() *Relay { rl := newRelay(nil); rl.encrypt = true; return rl }())
 
 	response, _ := readPage(t, url+"/static/sw.js")
 	if got := response.Header.Get("Service-Worker-Allowed"); got != "/dl/" {

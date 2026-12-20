@@ -1,4 +1,4 @@
-package main
+package relay
 
 import (
 	"context"
@@ -54,7 +54,7 @@ func (rec *record) releasePause(err error) {
 }
 
 // pauseTransfer starts a new wait after a disconnect. The caller holds rl.mu.
-func (rl *relay) pauseTransfer(rec *record, side string, reason error) error {
+func (rl *Relay) pauseTransfer(rec *record, side string, reason error) error {
 	if rec.pauses >= rl.maxPauses {
 		rl.end(rec.transfer.id, errPauseLimit)
 		return errPauseLimit
@@ -68,7 +68,7 @@ func (rl *relay) pauseTransfer(rec *record, side string, reason error) error {
 	return nil
 }
 
-func (rl *relay) setResumeTimer(rec *record, p *transferPause) {
+func (rl *Relay) setResumeTimer(rec *record, p *transferPause) {
 	id := rec.transfer.id
 	p.timer = time.AfterFunc(rl.resumeWait, func() {
 		rl.mu.Lock()
@@ -83,7 +83,7 @@ func (rl *relay) setResumeTimer(rec *record, p *transferPause) {
 
 // Leave the GET open between parts. If the next PUT goes missing, give the
 // sender the same resume window it would get after a dropped connection.
-func (rl *relay) waitBetweenParts(rec *record) *transferPause {
+func (rl *Relay) waitBetweenParts(rec *record) *transferPause {
 	p := &transferPause{waitingFor: waitingForSender, between: true, ready: make(chan struct{})}
 	rec.pause = p
 	id := rec.transfer.id
@@ -137,7 +137,7 @@ func uploadNumber(values []string) (int64, bool) {
 	return number, len(values) == 1 && valid && number > 0
 }
 
-func (rl *relay) resumeUpload(ctx context.Context, id string, keyHash [sha256.Size]byte, span uploadSpan, number int64) *uploadAttempt {
+func (rl *Relay) resumeUpload(ctx context.Context, id string, keyHash [sha256.Size]byte, span uploadSpan, number int64) *uploadAttempt {
 	attempt, old := rl.claimUpload(id, keyHash, span, number, true)
 	if old != nil {
 		select {
@@ -151,7 +151,7 @@ func (rl *relay) resumeUpload(ctx context.Context, id string, keyHash [sha256.Si
 	return attempt
 }
 
-func (rl *relay) claimUpload(id string, keyHash [sha256.Size]byte, span uploadSpan, number int64, replace bool) (*uploadAttempt, <-chan struct{}) {
+func (rl *Relay) claimUpload(id string, keyHash [sha256.Size]byte, span uploadSpan, number int64, replace bool) (*uploadAttempt, <-chan struct{}) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -202,7 +202,7 @@ type downloadClaim struct {
 	old     <-chan struct{} // wait for a replaced GET before claiming its place
 }
 
-func (rl *relay) claimDownload(r *http.Request, id string, writer *downloadWriter) (downloadClaim, int) {
+func (rl *Relay) claimDownload(r *http.Request, id string, writer *downloadWriter) (downloadClaim, int) {
 	d, code := rl.take(id, r.Header, writer, true)
 	if d.old != nil {
 		select {
@@ -217,7 +217,7 @@ func (rl *relay) claimDownload(r *http.Request, id string, writer *downloadWrite
 
 // take claims the first download, or the vacant receiver side of a pause.
 // Invalid ranges leave the transfer as it was, so the browser can try again.
-func (rl *relay) take(id string, headers http.Header, writer *downloadWriter, replace bool) (downloadClaim, int) {
+func (rl *Relay) take(id string, headers http.Header, writer *downloadWriter, replace bool) (downloadClaim, int) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -283,7 +283,7 @@ func downloadOffset(ranges []string) (int64, bool) {
 	return offset, valid && hasPrefix && hasSuffix
 }
 
-func (rl *relay) waitForUpload(r *http.Request, t *transfer, p *transferPause, download *downloadWriter) (*uploadAttempt, error) {
+func (rl *Relay) waitForUpload(r *http.Request, t *transfer, p *transferPause, download *downloadWriter) (*uploadAttempt, error) {
 	select {
 	case <-p.ready:
 	case <-r.Context().Done():
@@ -299,7 +299,7 @@ func (rl *relay) waitForUpload(r *http.Request, t *transfer, p *transferPause, d
 	return p.next, p.err
 }
 
-func (rl *relay) endDownloadWait(t *transfer, p *transferPause, reason error) {
+func (rl *Relay) endDownloadWait(t *transfer, p *transferPause, reason error) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -315,7 +315,7 @@ func (rl *relay) endDownloadWait(t *transfer, p *transferPause, reason error) {
 	rl.pauseTransfer(rec, waitingForReceiver, reason)
 }
 
-func (rl *relay) advance(id string, n int64) {
+func (rl *Relay) advance(id string, n int64) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -326,7 +326,7 @@ func (rl *relay) advance(id string, n int64) {
 
 // The download reports the result of each pipe. By then, all the writes
 // from that pipe are accounted for, so a new PUT can start at an exact byte.
-func (rl *relay) finishAttempt(id string, err error) (next *transferPause, senderErr error) {
+func (rl *Relay) finishAttempt(id string, err error) (next *transferPause, senderErr error) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 

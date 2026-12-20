@@ -1,4 +1,4 @@
-package main
+package relay
 
 import (
 	"bufio"
@@ -27,19 +27,19 @@ const testTimeout = 20 * time.Second
 // ---- Helpers ----
 
 // startServer runs a real HTTP server on a free port, using the real routes.
-func startServer(t *testing.T, rl *relay) string {
+func startServer(t *testing.T, rl *Relay) string {
 	t.Helper() // failures are reported at the caller's line, not in here
-	server := httptest.NewServer(routes(rl))
+	server := httptest.NewServer(rl.Handler())
 	t.Cleanup(server.Close) // runs when the test ends
 	return server.URL
 }
 
 // startWatchedServer is like startServer, and also sends the request method on
 // the returned channel each time a handler returns.
-func startWatchedServer(t *testing.T, rl *relay) (string, <-chan string) {
+func startWatchedServer(t *testing.T, rl *Relay) (string, <-chan string) {
 	t.Helper()
 	returned := make(chan string, 10)
-	handler := routes(rl)
+	handler := rl.Handler()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() { returned <- r.Method }() // deferred, so it also runs after a panic
 		handler.ServeHTTP(w, r)
@@ -155,7 +155,7 @@ func get(t *testing.T, url string) *http.Response {
 	return response
 }
 
-func waitingCount(rl *relay) int {
+func waitingCount(rl *Relay) int {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	count := 0
@@ -168,7 +168,7 @@ func waitingCount(rl *relay) int {
 }
 
 // waitForWaiting pauses the test until exactly want senders are waiting.
-func waitForWaiting(t *testing.T, rl *relay, want int) {
+func waitForWaiting(t *testing.T, rl *Relay, want int) {
 	t.Helper()
 	deadline := time.Now().Add(testTimeout)
 	for waitingCount(rl) != want {

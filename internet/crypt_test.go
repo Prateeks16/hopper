@@ -1,4 +1,4 @@
-package main
+package internet
 
 import (
 	"bytes"
@@ -30,7 +30,7 @@ func TestBrowserEncryptionOpensInGo(t *testing.T) {
 const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
-const crypt = require("./web/static/crypt.js");
+const crypt = require("../web/static/crypt.js");
 const [dir, size] = process.argv.slice(1);
 (async () => {
   const plaintext = Uint8Array.from({ length: Number(size) }, (_, i) => i % 251);

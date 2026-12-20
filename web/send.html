@@ -12,10 +12,13 @@
   <script src="/static/crypt.js" defer></script>
   <script src="/static/send.js" defer></script>
 </head>
-<body>
+<body data-encrypt="{{.Encrypt}}" data-link-base="{{.LinkBase}}">
   <header>
     <h1>Hopper</h1>
     <p>Send big files live. No account, no file storage.</p>
+    {{- if not .Encrypt}}
+    <p class="hint">Home network mode: the receiver must be on the same Wi-Fi. Files are not encrypted, so use a network you trust.</p>
+    {{- end}}
   </header>
 
   <main>

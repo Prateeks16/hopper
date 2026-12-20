@@ -1,23 +1,16 @@
-package main
+package relay
 
 import (
 	"bytes"
-	"embed"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"log"
 	"net/http"
 	"path"
-)
 
-// The line starting with //go:embed is an instruction to the Go compiler: pack
-// the whole web folder into the program. The finished hopper.exe then carries
-// its own pages, so there is only one file to copy to a server. The instruction
-// must sit directly above the variable, with no space after the slashes.
-//
-//go:embed web
-var webFiles embed.FS
+	"hopper/web"
+)
 
 // A template is a page with gaps, such as {{.Name}}, that we fill in for each
 // visitor. html/template also makes every value harmless first ("escaping"). The
@@ -26,7 +19,7 @@ var webFiles embed.FS
 //
 // Must stops the program at startup if a template has a mistake in it. That is
 // better than finding out when the first visitor arrives.
-var templates = template.Must(template.ParseFS(webFiles, "web/receive.html", "web/gone.html"))
+var templates = template.Must(template.ParseFS(web.Files, "send.html", "receive.html", "gone.html"))
 
 // contentSecurityPolicy tells the browser to load scripts, styles and images
 // from our own server only, and never to run a script written inside the page.
@@ -50,11 +43,14 @@ func setPageHeaders(w http.ResponseWriter) {
 	header.Set("Cache-Control", "no-store")
 }
 
-// handleSendPage serves GET /, the page for sending a file. It is the same for
-// everybody, so it is a plain file and not a template.
-func handleSendPage(w http.ResponseWriter, r *http.Request) {
-	setPageHeaders(w)
-	http.ServeFileFS(w, r, webFiles, "web/send.html")
+// handleSendPage serves GET /, the page for sending a file. The page is the same
+// for everybody; the template only tells send.js whether to encrypt and which
+// address to put in the links it shares (see Options).
+func (rl *Relay) handleSendPage(w http.ResponseWriter, r *http.Request) {
+	renderPage(w, http.StatusOK, "send.html", struct {
+		Encrypt  bool
+		LinkBase string
+	}{rl.encrypt, rl.linkBase})
 }
 
 // staticTypes lists the kinds of files in web/static. Go can work out the type
@@ -72,7 +68,7 @@ func handleStatic(w http.ResponseWriter, r *http.Request) {
 
 	file := r.PathValue("file")
 	contentType, known := staticTypes[path.Ext(file)]
-	content, err := webFiles.ReadFile("web/static/" + file)
+	content, err := web.Files.ReadFile("static/" + file)
 	if !known || err != nil {
 		http.NotFound(w, r)
 		return
@@ -87,7 +83,8 @@ func handleStatic(w http.ResponseWriter, r *http.Request) {
 	w.Write(content)
 }
 
-// handleDownloadWorker answers GET /dl/{token} when the browser's service worker
+// handleDownloadWorker answers GET /dl/{token}, which only encrypted transfers
+// use, when the browser's service worker
 // did not take the request (see web/static/sw.js). The worker normally answers
 // these addresses itself, inside the browser, so reaching the server means the
 // download cannot start this way. The receive page notices and tries another.
@@ -102,7 +99,7 @@ func handleDownloadWorker(w http.ResponseWriter, r *http.Request) {
 // they see to build a preview, so a link that started the download at once would
 // give the file to the chat app. Here the file moves only when a person presses
 // the Download button, which leads to /d/{id}.
-func (rl *relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
+func (rl *Relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	t, unknown := rl.availableDownload(id)
 	if t == nil {
@@ -124,7 +121,7 @@ func (rl *relay) handleReceivePage(w http.ResponseWriter, r *http.Request) {
 	}{t.id, t.name, humanSize(t.size), t.meta, t.resumable})
 }
 
-func (rl *relay) availableDownload(id string) (t *transfer, unknown bool) {
+func (rl *Relay) availableDownload(id string) (t *transfer, unknown bool) {
 	if !validID.MatchString(id) {
 		return nil, false
 	}
@@ -134,7 +131,7 @@ func (rl *relay) availableDownload(id string) (t *transfer, unknown bool) {
 	if rec != nil && (rec.state == stateWaiting || (rec.pause != nil && rec.pause.waitingFor == waitingForReceiver)) {
 		return rec.transfer, false
 	}
-	return nil, rec == nil && rl.usedLinks.state(id) == ""
+	return nil, rec == nil && rl.usedState(id) == ""
 }
 
 // renderPage fills in a template and sends the result.
@@ -158,7 +155,7 @@ func renderPage(w http.ResponseWriter, status int, name string, data any) {
 // the transfer is doing, because the browser cannot tell: it reports the first
 // few megabytes as sent while they are still waiting in a buffer. After the end
 // the answer is the final state, for as long as we remember the ID.
-func (rl *relay) handleStatus(w http.ResponseWriter, r *http.Request) {
+func (rl *Relay) handleStatus(w http.ResponseWriter, r *http.Request) {
 	setPageHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 
@@ -178,13 +175,13 @@ type statusInfo struct {
 	Attempt    int64  `json:"attempt,omitempty"`
 }
 
-func (rl *relay) status(id string) statusInfo {
+func (rl *Relay) status(id string) statusInfo {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	rec := rl.records[id]
 	if rec == nil {
-		if state := rl.usedLinks.state(id); state != "" {
+		if state := rl.usedState(id); state != "" {
 			return statusInfo{State: state}
 		}
 		return statusInfo{State: "unknown"}

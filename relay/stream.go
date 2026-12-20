@@ -1,4 +1,4 @@
-package main
+package relay
 
 import (
 	"context"
@@ -26,7 +26,7 @@ func newUploadAttempt() *uploadAttempt {
 }
 
 // sendBody waits for the receiver's verdict as well as the end of this PUT.
-func (rl *relay) sendBody(w http.ResponseWriter, r *http.Request, a *uploadAttempt) (int64, error) {
+func (rl *Relay) sendBody(w http.ResponseWriter, r *http.Request, a *uploadAttempt) (int64, error) {
 	body := r.Body
 	if rl.maxFileSize > 0 && r.ContentLength < 0 {
 		// A chunked upload gives us no size up front. MaxBytesReader passes
@@ -108,7 +108,7 @@ func (u *uploadReader) Read(p []byte) (int, error) {
 
 // receiveBody stays with one HTTP response while its upload attempts come and
 // go. The headers go out once, even if the sender stalls before the first byte.
-func (rl *relay) receiveBody(r *http.Request, t *transfer, download *downloadWriter, a *uploadAttempt, offset int64) error {
+func (rl *Relay) receiveBody(r *http.Request, t *transfer, download *downloadWriter, a *uploadAttempt, offset int64) error {
 	_, err := download.Write(nil)
 	for {
 		if err == nil {

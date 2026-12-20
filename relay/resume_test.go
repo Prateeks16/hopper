@@ -1,4 +1,4 @@
-package main
+package relay
 
 import (
 	"bytes"
@@ -33,7 +33,7 @@ func getRange(t *testing.T, url, headers string) *rawClient {
 	return dial(t, url, "GET /d/clip HTTP/1.1\r\nHost: localhost\r\n"+headers+"\r\n")
 }
 
-func waitForStatus(t *testing.T, rl *relay, state, side string) statusInfo {
+func waitForStatus(t *testing.T, rl *Relay, state, side string) statusInfo {
 	t.Helper()
 	deadline := time.Now().Add(testTimeout)
 	for {
@@ -64,7 +64,7 @@ func checkFileHash(t *testing.T, whole, prefix, rest []byte, err error) {
 	}
 }
 
-func checkSlots(t *testing.T, rl *relay, want int) {
+func checkSlots(t *testing.T, rl *Relay, want int) {
 	t.Helper()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()

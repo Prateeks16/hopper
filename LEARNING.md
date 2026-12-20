@@ -1,4 +1,200 @@
-# Hopper, step 1: a live transfer
+# Learning Go with Hopper
+
+Hopper sends a file from one browser to another while both are open. It has two parts:
+
+- **Part 1, home network:** a phone and a laptop on the same Wi-Fi. This is what `hopper` does when you start it. It is all you need to explain how Hopper works.
+- **Part 2, internet:** the same core, plus end-to-end encryption, limits per client and used links that survive a restart. `hopper -internet` turns it on. It needs a server with HTTPS, so it waits until there is one.
+
+Read Part 1 first. Part 2 lives in its own files, so you can leave it for later.
+
+## Code layout
+
+```
+main.go              starts the server; chooses home network or -internet
+relay/               the core, used in both modes
+  relay.go           a transfer's life: add, wait, hand over, end
+  stream.go          copying the bytes from the upload to the download
+  resume.go          picking up again after a dropped connection
+  pages.go           the web pages and /status
+  routes.go          which URL goes to which function
+  options.go         the settings, and the two plug-in points for Part 2
+  parts.go           Part 2 only: encrypted files arrive in parts
+internet/            Part 2 only
+  limits.go          how many requests and transfers each client may make
+  used_links.go      a file that keeps used links used after a restart
+web/                 the pages, scripts and styles, packed into the program
+  embed.go
+  send.html, receive.html, gone.html
+  static/send.js     the send page; uploadWhole is the home network upload
+  static/crypt.js, download.js, sw.js    Part 2 only: encryption
+```
+
+Each folder is a **package**: a group of Go files that belong together. `main.go` uses the other three.
+
+## Go packages in one minute
+
+A package is a folder of `.go` files that start with the same `package` line. Names that start with a capital letter can be used from other packages; names with a small letter stay inside.
+
+Make a folder with a file `go.mod` that says:
+
+```
+module demo
+
+go 1.27
+```
+
+Then `greet/greet.go`:
+
+```go
+package greet
+
+// Hello starts with a capital letter, so other packages can use it.
+func Hello(name string) string {
+	return "Hi " + name + exclaim()
+}
+
+// exclaim starts with a small letter, so only package greet can use it.
+func exclaim() string {
+	return "!"
+}
+```
+
+And `main.go` next to `go.mod`:
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"demo/greet"
+)
+
+func main() {
+	fmt.Println(greet.Hello("Prateek"))
+}
+```
+
+`go run .` prints:
+
+```
+Hi Prateek!
+```
+
+Add `fmt.Println(greet.exclaim())` to `main` and Go refuses to build it:
+
+```
+.\main.go:11:20: name exclaim not exported by package greet
+```
+
+**In Hopper:** the module is called `hopper` (see `go.mod`), so `main.go` imports `hopper/relay` and `hopper/internet`. From outside, `relay` shows only a few names: `New`, `Options`, `Relay`, `Handler`, `Stop`, `Guard`, `Outcomes` and `IsFinalState`. Everything else, such as `add` and `record`, stays inside. The tests in `relay/` are in package `relay` too, so they can still look inside.
+
+## Plug-in points: interfaces
+
+The core must not know about Part 2, yet Part 2 has to add limits to it. An **interface** solves this. It lists methods; any type that has them fits. A missing plug-in is `nil`, which means "no limits".
+
+```go
+package main
+
+import "fmt"
+
+// Guard is a plug-in point: anything with an Allow method fits.
+type Guard interface {
+	Allow(who string) bool
+}
+
+type Relay struct {
+	guard Guard // nil means "no limits"
+}
+
+func (r Relay) Send(who string) {
+	if r.guard != nil && !r.guard.Allow(who) {
+		fmt.Println(who, "refused")
+		return
+	}
+	fmt.Println(who, "sent a file")
+}
+
+// OnlyTwo lets each person send twice.
+type OnlyTwo struct{ count map[string]int }
+
+func (g OnlyTwo) Allow(who string) bool {
+	g.count[who]++
+	return g.count[who] <= 2
+}
+
+func main() {
+	home := Relay{} // home network: no guard
+	home.Send("ana")
+	home.Send("ana")
+	home.Send("ana")
+
+	public := Relay{guard: OnlyTwo{count: map[string]int{}}}
+	public.Send("ana")
+	public.Send("ana")
+	public.Send("ana")
+}
+```
+
+```
+ana sent a file
+ana sent a file
+ana sent a file
+ana sent a file
+ana sent a file
+ana refused
+```
+
+**In Hopper:** `relay/options.go` has two such plug-in points, `Guard` (limits) and `Outcomes` (used links). On a home network both are `nil`. With `-internet`, `main.go` plugs in `internet.Limits` and `internet.UsedLinks`. The `relay` package never imports `internet`, so you can read and test the core without it.
+
+# Part 1: sharing on your home network
+
+## Run it
+
+```powershell
+cd P:\Hopper
+go run .
+```
+
+It prints something like:
+
+```
+open http://192.168.1.9:8080 on this computer, or on any phone or laptop on the same Wi-Fi
+```
+
+The first time, Windows asks whether to let Hopper through the firewall. Allow it on **private networks**, or phones cannot connect. Then:
+
+1. On the laptop, open the address it printed (or `http://localhost:8080`) and choose a file.
+2. On the phone, scan the QR code with the camera. The link uses the laptop's Wi-Fi address, even if you opened the page as `localhost`.
+3. Press **Download** on the phone. The file goes from the laptop's browser, through Hopper, to the phone.
+
+It works the other way too: open the address on the phone, send from there, and receive on the laptop. Any device with a browser works: Android, iPhone, Windows, Mac, Linux.
+
+On a home network nothing is encrypted, because browsers allow Web Crypto only on `https` pages and on `localhost`. Use a Wi-Fi you trust, not a café's.
+
+## Read the code, in this order
+
+1. **`main.go`**: the flags, `wifiAddress` (how Hopper finds the laptop's Wi-Fi address), and how the server starts and stops.
+2. **`relay/options.go`**: `Options` and `New`. On a home network, `Guard` and `Outcomes` stay `nil`.
+3. **`relay/routes.go`**: which URL goes to which function.
+4. **[Step 1](#step-1-a-live-transfer)** below: `relay/relay.go` and `relay/stream.go`, the engine that moves the bytes.
+5. **[Step 2](#step-2-the-web-page)**: `relay/pages.go`, `web/send.html`, `web/receive.html`, and in `web/static/send.js` the functions `startTransfer`, `beginUpload` and `uploadWhole`.
+6. **[Step 3](#step-3-resume)**: `relay/resume.go`, picking up after a dropped connection. It works the same in both modes.
+
+Skip `relay/parts.go`, the `internet` folder, and `crypt.js`, `download.js` and `sw.js` until Part 2.
+
+## How it works, in four sentences
+
+1. The laptop's browser makes a long random ID and sends the file with `PUT /send/{id}`; Hopper holds that request open until someone asks for the same ID.
+2. The phone opens the link `/r/{id}` and presses Download, which asks for `GET /d/{id}`.
+3. Hopper connects the two requests with an `io.Pipe`, so each piece of the upload goes straight into the download and nothing is saved on disk.
+4. If a connection drops, the send page asks `/status/{id}` where it stopped and sends the rest from there.
+
+# The steps, in the order they were built
+
+The steps below explain each part in detail. Steps 1 to 3 are the core from Part 1. Steps 4, 5 and 7 are Part 2, internet only: limits, used links and encryption. Step 6 (several files as a ZIP) works in both modes.
+
+# Step 1: a live transfer
 
 Step 1 is the engine that moves the file. [Step 2](#step-2-the-web-page) is the web page on top of it. [Resume](#step-3-resume) adds a way to reconnect, and [Step 4](#step-4-getting-ready-for-the-internet) adds server limits and a way to deploy it. [Step 5](#step-5-qr-codes-and-used-links) adds a QR code and keeps used links from reopening after a restart.
 
@@ -26,35 +222,35 @@ The map is only for finding each other. The bytes go through the pipe.
 ## What to read, in this order
 
 1. **`main.go`**: how the server starts, which URL goes to which function, and how it stops.
-2. **`relay.go`**, from top to bottom: first the types (`transfer`, `record`, and `relay`), then `add`, `giveUp`, and `end`, which use the map. The matching `take` function is in **`resume.go`**.
-3. **`handleSend`** and `waitForReceiver` in **`relay.go`**, then `sendBody` in **`stream.go`**.
-4. **`handleReceive`** in **`relay.go`**, then `receiveBody` in **`stream.go`**. Read both copy functions together. They run at the same time. The bytes go through the pipe, and the result comes back through the `received` channel.
+2. **`relay/relay.go`**, from top to bottom: first the types (`transfer`, `record`, and `relay`), then `add`, `giveUp`, and `end`, which use the map. The matching `take` function is in **`relay/resume.go`**.
+3. **`handleSend`** and `waitForReceiver` in **`relay/relay.go`**, then `sendBody` in **`relay/stream.go`**.
+4. **`handleReceive`** in **`relay/relay.go`**, then `receiveBody` in **`relay/stream.go`**. Read both copy functions together. They run at the same time. The bytes go through the pipe, and the result comes back through the `received` channel.
 5. **`refuseUpload`**: why saying "no" to an upload takes more than one line.
-6. **`relay_test.go`**: start with `TestFileArrivesUnchanged`, then `TestReceiverLeavesWhileSenderIsPaused`. Each test shows one promise the server makes.
+6. **`relay/relay_test.go`**: start with `TestFileArrivesUnchanged`, then `TestReceiverLeavesWhileSenderIsPaused`. Each test shows one promise the server makes.
 
-Everything is in one package (`main`), because the program is small and this way there is only one folder to follow. If the relay grows, it can move to its own package later.
+Steps 1 to 3 live in the `relay` folder, a package of its own (see [Code layout](#code-layout)).
 
 ## Go ideas used here
 
 | Idea | In one line | Where |
 |---|---|---|
-| Handler and route | A function that answers one kind of request | `routes` in `main.go` |
+| Handler and route | A function that answers one kind of request | `Handler` in `relay/routes.go` |
 | Path value | The `{id}` part of the URL | `handleSend`, `handleReceive` |
-| Goroutine | A function running at the same time as others | `main.go` and `sendBody` in `stream.go` |
+| Goroutine | A function running at the same time as others | `main.go` and `sendBody` in `relay/stream.go` |
 | Channel | A way for goroutines to send values or signals | `transfer.claimed` and `uploadAttempt.received` |
 | `select` | Wait until one of several channels is ready; if several are, Go picks one at random | `waitForReceiver`, `main` |
 | Mutex | A lock, so only one goroutine uses the map at a time | `relay`, `add`, `take`, `finishAttempt` |
 | `defer` | Run this when the function returns | `add`, `take`, `finishAttempt`, `main` |
 | Pipe | Connects a writer to a reader and stores nothing | created in `newUploadAttempt` |
-| `io.Copy` | Streams from a reader to a writer (see below) | `sendBody`, `receiveBody` in `stream.go` |
-| Interface | Any type with the right methods fits, such as `io.Reader` | `uploadReader` in `stream.go`; `endless` in the tests |
+| `io.Copy` | Streams from a reader to a writer (see below) | `sendBody`, `receiveBody` in `relay/stream.go` |
+| Interface | Any type with the right methods fits, such as `io.Reader` | `uploadReader` in `relay/stream.go`; `endless` in the tests |
 | Context | Tells running code that it is time to give up | `r.Context()` in `waitForReceiver`; `main` |
-| `context.AfterFunc` | Call a function when a context is cancelled | `copyDownload` in `stream.go` |
-| Deadline | Makes a read or write fail after a set time, so it cannot wait forever | `stream.go` and `refuseUpload` |
+| `context.AfterFunc` | Call a function when a context is cancelled | `copyDownload` in `relay/stream.go` |
+| Deadline | Makes a read or write fail after a set time, so it cannot wait forever | `relay/stream.go` and `refuseUpload` |
 | Ticker and timeout | A signal every few seconds, or once after a while | `waitForReceiver` |
-| Named errors | Give different failures names the code can check | top of `relay.go`, `replyToSender` |
+| Named errors | Give different failures names the code can check | top of `relay/relay.go`, `replyToSender` |
 | `panic` with `http.ErrAbortHandler` | Break the connection on purpose | `handleReceive` |
-| Method | A function that belongs to a type: `func (rl *relay) ...` | most of `relay.go` |
+| Method | A function that belongs to a type: `func (rl *relay) ...` | most of `relay/relay.go` |
 | Table test | One test run over a list of cases | `TestFileNameIsMadeSafe` |
 
 Two details worth knowing:
@@ -151,11 +347,11 @@ Now people can use Hopper from a browser, on a laptop or a phone, without curl. 
 
 ## What to read, in this order
 
-1. **`routes` in `main.go`**: four new lines, one for each new address.
-2. **`pages.go`**, from top to bottom. It is short, and each function answers one kind of request.
+1. **`Handler` in `relay/routes.go`**: four new lines, one for each new address.
+2. **`relay/pages.go`**, from top to bottom. It is short, and each function answers one kind of request.
 3. **`web/receive.html`** next to `handleReceivePage`: see how `{{.Name}}` in the page gets its value from the Go code.
-4. **`record`, `add`, and `end` in `relay.go`**, then `take` in `resume.go` and `status` in `pages.go`. Think of cloakroom tickets. `add` writes a new ticket that says "waiting". `take` changes it to "sending". `end` writes down how it went, such as "delivered" or "failed". `status` reads the ticket.
-5. **`pages_test.go`**: start with `TestReceivePageDoesNotClaim`. It opens the link three times, like a chat app would, and then checks that the file is still there.
+4. **`record`, `add`, and `end` in `relay/relay.go`**, then `take` in `relay/resume.go` and `status` in `relay/pages.go`. Think of cloakroom tickets. `add` writes a new ticket that says "waiting". `take` changes it to "sending". `end` writes down how it went, such as "delivered" or "failed". `status` reads the ticket.
+5. **`relay/pages_test.go`**: start with `TestReceivePageDoesNotClaim`. It opens the link three times, like a chat app would, and then checks that the file is still there.
 6. **`web/static/send.js`**, if you are curious. This is JavaScript and not Go: it picks the file, starts the upload and moves the progress bar.
 
 ## New Go ideas
@@ -194,7 +390,7 @@ GET /{$}  /      match: true
 GET /{$}  /oops  match: false
 ```
 
-**In Hopper:** `GET /{$}` in `routes`. The send page answers `/`, and a mistyped address gets a 404.
+**In Hopper:** `GET /{$}` in `Handler`. The send page answers `/`, and a mistyped address gets a 404.
 
 ### 2. `go:embed`: pack files into the program
 
@@ -224,7 +420,7 @@ Hello from a file!
 
 Now try `go build main.go`, delete `note.txt`, and run `.\main.exe`. It still prints the text, because the text is inside the program.
 
-**In Hopper:** `webFiles` at the top of `pages.go` holds the whole `web` folder. This also means that after changing a page you have to stop the server and start it again.
+**In Hopper:** `Files` in `web/embed.go` holds the pages and the `static` folder. `go:embed` can only reach files in its own folder or below it, which is why this tiny package sits inside `web`. This also means that after changing a page you have to stop the server and start it again.
 
 ### 3. `html/template`: fill in a page safely
 
@@ -279,7 +475,7 @@ func main() {
 {"state":"waiting"}
 ```
 
-**In Hopper:** `handleStatus` in `pages.go`. It writes to `w`, the reply, where this example writes to the screen.
+**In Hopper:** `handleStatus` in `relay/pages.go`. It writes to `w`, the reply, where this example writes to the screen.
 
 ### 5. `time.AfterFunc`: set an alarm
 
@@ -311,7 +507,7 @@ now:   1 ticket
 later: 0 tickets
 ```
 
-**In Hopper:** `end` in `relay.go` sets an alarm for one hour, and then the server forgets the used ID. Without it, the list would get longer for as long as the server runs.
+**In Hopper:** `end` in `relay/relay.go` sets an alarm for one hour, and then the server forgets the used ID. Without it, the list would get longer for as long as the server runs.
 
 ## Try it
 
@@ -347,9 +543,9 @@ Hopper now ends a transfer when the sender stops sending or the receiver stops r
 ## What to read, in this order
 
 1. **`main.go`** for the flags, server settings, and shutdown signal.
-2. **`stream.go`** with **`relay.go`** open next to it. The pipe is the same pipe from step 1. The upload and download now have deadlines at the socket ends.
-3. **`limit.go`** for the three request counters and the check that decides whose IP is counted.
-4. **`stream_test.go`** and **`limit_test.go`** for examples of a stalled side and a quota that resets.
+2. **`relay/stream.go`** with **`relay/relay.go`** open next to it. The pipe is the same pipe from step 1. The upload and download now have deadlines at the socket ends.
+3. **`internet/limits.go`** for the three request counters and the check that decides whose IP is counted.
+4. **`relay/stream_test.go`** and **`internet/limit_test.go`** for examples of a stalled side and a quota that resets.
 
 ## New Go ideas
 
@@ -381,7 +577,7 @@ func main() {
 flush failed: true
 ```
 
-**In Hopper:** `uploadReader.Read` and `downloadWriter.Write` in `stream.go` set a fresh deadline before each operation. The download also flushes under the deadline because a buffered write might never reach the socket. Each side clears its deadline when the operation finishes. If either side stalls, the pipe carries the failure to the other side.
+**In Hopper:** `uploadReader.Read` and `downloadWriter.Write` in `relay/stream.go` set a fresh deadline before each operation. The download also flushes under the deadline because a buffered write might never reach the socket. Each side clears its deadline when the operation finishes. If either side stalls, the pipe carries the failure to the other side.
 
 ### 2. A fixed window for counting requests
 
@@ -411,9 +607,9 @@ allowed: false
 allowed: true
 ```
 
-**In Hopper:** `retryAfter` in `limit.go` holds a mutex while it checks or updates the counter. It throws away the old map on the first request of the new window. Each client gets 60 upload attempts per hour, 120 page and download requests per minute, and 600 status checks per minute. Separate counters let people open a download page while other tabs check their uploads. A quota refusal includes how many more seconds to wait.
+**In Hopper:** `retryAfter` in `internet/limits.go` holds a mutex while it checks or updates the counter. It throws away the old map on the first request of the new window. Each client gets 60 upload attempts per hour, 120 page and download requests per minute, and 600 status checks per minute. Separate counters let people open a download page while other tabs check their uploads. A quota refusal includes how many more seconds to wait.
 
-Think of the transfer cap like seats in a shared room. There are 20 seats, and `-max-transfers-per-ip` gives each client up to 5 by default. In `relay.go`, `add` checks both limits while it holds the lock and `end` gives the seat back. People behind the same public IPv4 address share those seats and request allowances. For IPv6, Hopper counts the first 64 bits as one client, because a device can choose many addresses with the same prefix. If a request counter map fills up, Hopper keeps counting the clients it already knows and admits newcomers without adding entries. The transfer slot limits still apply.
+Think of the transfer cap like seats in a shared room. There are 20 seats, and `-max-transfers-per-ip` gives each client up to 5 by default. In `relay/relay.go`, `add` checks both limits while it holds the lock and `end` gives the seat back. People behind the same public IPv4 address share those seats and request allowances. For IPv6, Hopper counts the first 64 bits as one client, because a device can choose many addresses with the same prefix. If a request counter map fills up, Hopper keeps counting the clients it already knows and admits newcomers without adding entries. The transfer slot limits still apply.
 
 ### 3. Read at most N bytes from a request
 
@@ -501,7 +697,7 @@ same download stays open                             old PUT ends (424)
 Too many drops or too long paused -> failed
 ```
 
-Read `finishAttempt` and `take` in **`resume.go`**, then follow the pipe changes in `receiveBody` in **`stream.go`**. Think of a book that is being read aloud. If the reader's call drops, the listener stays on the line and the reader starts with the next word. If the listener's call drops, they call back and say which word they need to hear next.
+Read `finishAttempt` and `take` in **`relay/resume.go`**, then follow the pipe changes in `receiveBody` in **`relay/stream.go`**. Think of a book that is being read aloud. If the reader's call drops, the listener stays on the line and the reader starts with the next word. If the listener's call drops, they call back and say which word they need to hear next.
 
 Sometimes the other end still hears silence on the old call and has no way to tell that it dropped. The send tab numbers its PUTs, so Hopper can close an earlier pipe when it sees a higher number with the right key. It waits for the open download to account for the last bytes before it checks the new offset. On the receiver side, a matching `If-Range` tells Hopper that the requester has the current file's download headers and can replace the old connection.
 
@@ -681,7 +877,7 @@ first
 second
 ```
 
-**In Hopper**, `usedLinkFile.append` opens the state file, writes one line and closes the file before the transfer handler returns.
+**In Hopper**, `UsedLinks.append` in `internet/used_links.go` opens the state file, writes one line and closes the file before the transfer handler returns.
 
 ### 3. Replace a file after the new copy is ready
 
@@ -707,7 +903,7 @@ func main() {
 still live
 ```
 
-**In Hopper**, `usedLinkFile.rewrite` copies the unexpired outcomes to a temporary file. It replaces the state file only after the copy is written and closed.
+**In Hopper**, `UsedLinks.rewrite` copies the unexpired outcomes to a temporary file. It replaces the state file only after the copy is written and closed.
 
 # Step 6: Send several files or a folder
 
@@ -756,7 +952,7 @@ nonce:  [8 bytes: record number] [4 bytes: 1 for the last record, else 0]
 
 Sending: the browser cannot stream an upload in every browser, so `send.js` sends the encrypted file in parts of about 16 MiB, each a `PUT` with a `Content-Range` header. The server joins the parts into the one download. Receiving: a service worker (`web/static/sw.js`) decrypts the stream as it arrives and hands it to the browser as a normal download, so a file of many GB never sits in memory. Where there is no service worker, the page decrypts up to 1 GB in memory instead.
 
-Read `handlePart` in **`parts.go`**, `waitBetweenParts` in **`resume.go`**, then **`web/static/crypt.js`**, `sendPart` in **`web/static/send.js`**, **`web/static/sw.js`**, `decryptedStream` in **`web/static/download.js`**, and `openEncryptedLink` in **`web/static/receive.js`**.
+Read `handlePart` in **`relay/parts.go`**, `waitBetweenParts` in **`relay/resume.go`**, then **`web/static/crypt.js`**, `sendPart` in **`web/static/send.js`**, **`web/static/sw.js`**, `decryptedStream` in **`web/static/download.js`**, and `openEncryptedLink` in **`web/static/receive.js`**.
 
 ## New Go ideas
 
@@ -803,7 +999,7 @@ hello <nil>
 cipher: message authentication failed
 ```
 
-**In Hopper**, `crypt_test.go` uses exactly this to open what the browser code encrypted, record by record, and checks the last flag. The server itself never decrypts anything.
+**In Hopper**, `internet/crypt_test.go` uses exactly this to open what the browser code encrypted, record by record, and checks the last flag. The server itself never decrypts anything.
 
 ### 2. Split a header with `strings.Cut`
 
@@ -830,4 +1026,4 @@ func main() {
 true 0 15 16
 ```
 
-**In Hopper**, `partSpan` in `parts.go` reads each part's position this way, then checks it: the part must start exactly where the download has got to, and its length must match `Content-Length`.
+**In Hopper**, `partSpan` in `relay/parts.go` reads each part's position this way, then checks it: the part must start exactly where the download has got to, and its length must match `Content-Length`.

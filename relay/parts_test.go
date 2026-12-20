@@ -1,4 +1,4 @@
-package main
+package relay
 
 import (
 	"bytes"
@@ -27,7 +27,7 @@ func putPart(t *testing.T, url, span, key, meta string, length, attempt int, dat
 func TestPartUploadsKeepOneDownloadOpen(t *testing.T) {
 	rl := newRelay(nil)
 	rl.maxPauses = 0
-	rl.uploadLimit = newRateLimit(1, time.Hour)
+	rl.guard = &testGuard{uploads: 1} // parts after the first must not use up the quota
 	url := startServer(t, rl)
 	file := make([]byte, 100_000)
 	rand.Read(file)
